@@ -18,6 +18,8 @@ hypervisor, or cloud-specific fields are required.
 
 Multiple group memberships are allowed, including all three core roles on
 one machine, as in [`topology-3-vm.yml`](../inventory/examples/topology-3-vm.yml).
+The same role-based inventory schema supports dedicated LB nodes as in
+[`topology-5-vm.yml`](../inventory/examples/topology-5-vm.yml).
 The Monitoring **server** is explicitly out of scope; metrics must be made
 available for the existing external monitoring stack in a later milestone.
 
@@ -73,7 +75,10 @@ in the example intentionally do not route to real servers.
    do not use this example inventory with the old deployment entry points.
 2. This increment does **not** configure HAProxy Read routing, Keepalived's
    second VIP, or PostgreSQL storage. Those require separate reviewed changes.
-3. It does **not** implement dynamic scale-out/in or data migration.
+3. It does **not** implement dynamic scale-out/in or data migration. The
+   dedicated initial LB entry point `playbooks/lb-bootstrap-lab.yml` supports
+   fresh placement only; *existing* LB moves require a separate, approved
+   maintenance-window migration and verified PostgreSQL HBA admission.
 4. GitHub Actions validates public code only, never accesses company servers.
 
 ### Lab-only automatic storage discovery

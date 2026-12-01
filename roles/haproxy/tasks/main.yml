@@ -1,9 +1,22 @@
 ---
+- name: Require a controller-side Patroni REST CA for dedicated TLS load balancers
+  ansible.builtin.assert:
+    that:
+      - >-
+        (patroni_rest_tls_ca_source | default('') | length > 0)
+        or (inventory_hostname in groups.get('postgresql_nodes', groups.get('postgresql_cluster', [])))
+    fail_msg: >-
+      A dedicated LB cannot read /etc/patroni/tls/ca.crt from a database host.
+      Set patroni_rest_tls_ca_source to the approved CA on the Ansible controller.
+  when: patroni_rest_tls_enabled | bool
+
 - name: Install HAProxy
   ansible.builtin.apt:
     name: haproxy
     state: present
     policy_rc_d: 101
+    update_cache: true
+    cache_valid_time: 3600
 
 - name: Allow HAProxy to bind the non-local VIP on standby nodes
   ansible.posix.sysctl:
@@ -24,9 +37,9 @@
 
 - name: Install the Patroni REST CA for HAProxy health checks
   ansible.builtin.copy:
-    src: '{{ patroni_rest_tls_ca_file }}'
+    src: "{{ patroni_rest_tls_ca_source if (patroni_rest_tls_ca_source | default('') | length > 0) else patroni_rest_tls_ca_file }}"
     dest: '{{ haproxy_patroni_tls_ca_file }}'
-    remote_src: true
+    remote_src: "{{ (patroni_rest_tls_ca_source | default('') | length) == 0 }}"
     owner: root
     group: root
     mode: '0644'

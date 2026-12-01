@@ -1,0 +1,27 @@
+---
+# Called on replacement host; only read commands are delegated to a survivor.
+- name: Prove both surviving voters can commit requests
+  ansible.builtin.command:
+    argv: [etcdctl, "--endpoints={{ recovery_survivor_endpoints }}", '--command-timeout=5s', endpoint, health]
+  delegate_to: "{{ recovery_observer }}"
+  changed_when: false
+- name: Read membership from the existing cluster
+  ansible.builtin.command:
+    argv: [etcdctl, "--endpoints={{ recovery_survivor_endpoints }}", '--command-timeout=5s', member, list, '-w', json]
+  delegate_to: "{{ recovery_observer }}"
+  changed_when: false
+  register: recovery_members
+- name: Read both survivor statuses
+  ansible.builtin.command:
+    argv: [etcdctl, "--endpoints={{ recovery_survivor_endpoints }}", '--command-timeout=5s', endpoint, status, '-w', json]
+  delegate_to: "{{ recovery_observer }}"
+  changed_when: false
+  register: recovery_status
+- name: Validate actual cluster and original member identity
+  ansible.builtin.set_fact:
+    recovery_plan: "{{ (recovery_members.stdout | from_json) | etcd_replacement_state(recovery_status.stdout | from_json, recovery_host_ips, inventory_hostname, replacement_old_member_id) }}"
+- name: Require the explicitly approved cluster identity on every apply observation
+  ansible.builtin.assert:
+    that:
+      - recovery_plan.cluster_id == replacement_cluster_id | default('') | string
+  when: replacement_apply | default(false) | bool

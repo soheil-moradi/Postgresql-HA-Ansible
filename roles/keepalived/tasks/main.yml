@@ -4,6 +4,8 @@
     name: keepalived
     state: present
     policy_rc_d: 101
+    update_cache: true
+    cache_valid_time: 3600
 
 - name: Install HAProxy health check script for Keepalived
   ansible.builtin.template:

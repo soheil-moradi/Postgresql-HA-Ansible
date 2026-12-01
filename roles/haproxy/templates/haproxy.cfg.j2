@@ -33,7 +33,7 @@ backend patroni_primary_nodes
     http-check connect ssl verify required ca-file {{ haproxy_patroni_tls_ca_file }}
 {% endif %}
     http-check expect status 200
-{% for host in groups['postgresql_cluster'] %}
+{% for host in groups.get('postgresql_nodes', groups.get('postgresql_cluster', [])) %}
     server {{ host }} {{ hostvars[host].ansible_host }}:{{ postgresql_port }} check port {{ patroni_rest_port }} inter 2s fall 3 rise 2 on-marked-down shutdown-sessions
 {% endfor %}
 
@@ -58,7 +58,7 @@ frontend prometheus_metrics
     mode http
 
 {% if postgresql_monitoring_cidrs | default([]) | length > 0 %}
-    acl prometheus_allowed_source src {{ (postgresql_monitoring_cidrs + (groups['postgresql_cluster'] | map('extract', hostvars, 'ansible_host') | list)) | join(' ') }}
+    acl prometheus_allowed_source src {{ (postgresql_monitoring_cidrs + (((groups.get('postgresql_nodes', groups.get('postgresql_cluster', [])) + groups.get('load_balancer_nodes', [])) | unique | list) | map('extract', hostvars, 'ansible_host') | list)) | join(' ') }}
     http-request deny unless prometheus_allowed_source
 {% endif %}
 

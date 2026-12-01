@@ -1,0 +1,40 @@
+---
+# Only for preparing a NEW dedicated LB before a controlled group cutover.
+# All Keepalived role defaults are inherited, but VRRP is never started here.
+- name: Install Keepalived without automatic service startup
+  ansible.builtin.apt:
+    name: keepalived
+    state: present
+    policy_rc_d: 101
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Keep destination VRRP stopped and disabled before the cutover
+  ansible.builtin.systemd_service:
+    name: keepalived
+    state: stopped
+    enabled: false
+
+- name: Install the project HAProxy health-check script on new LB
+  ansible.builtin.template:
+    src: check_haproxy.sh.j2
+    dest: /usr/local/sbin/check_haproxy.sh
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Render only the destination LB peer set without activating VRRP
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    owner: root
+    group: root
+    mode: '0600'
+    validate: 'keepalived -t -f %s'
+  no_log: true
+
+- name: Validate staged Keepalived configuration without starting VRRP
+  ansible.builtin.command:
+    argv: [keepalived, -t, -f, /etc/keepalived/keepalived.conf]
+  changed_when: false
+  no_log: true

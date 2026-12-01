@@ -1,0 +1,372 @@
+---
+# Incremental single-entry-point implementation. Existing plaintext lab only.
+- ansible.builtin.import_playbook: inventory-preflight.yml
+
+- name: Validate the supported reconciliation policy
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Refuse unsupported topologies or execution modes
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - ansible_limit is not defined or ansible_limit | length == 0
+          - groups['postgresql_nodes'] | length == 3
+          - groups['postgresql_nodes'] | sort == groups['etcd_nodes'] | sort
+          - groups['postgresql_nodes'] | sort == groups['load_balancer_nodes'] | sort
+        fail_msg: >-
+          This version supports only the existing three-node colocated lab.
+          Fresh deployment, scaling, placement changes and degraded etcd are not supported.
+          Do not use --limit or --check.
+
+- name: Discover managed database and endpoint state
+  hosts: postgresql_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    reconcile_scope: "{{ postgres_cluster_name | default('pg-lab') }}"
+    reconcile_data: "{{ postgres_mount_point | default('/var/lib/postgresql') }}/16/patroni"
+    reconcile_owner: "{{ reconcile_scope }}|{{ inventory_hostname }}|{{ ansible_host }}|16"
+  tasks:
+    - name: Require explicit lab policy and supported transport on every host
+      ansible.builtin.assert:
+        that:
+          - reconcile_lab_recovery_enabled | default(false) | bool
+          - not (etcd_tls_enabled | default(false) | bool)
+          - not (patroni_rest_tls_enabled | default(false) | bool)
+          - not (postgresql_tls_activation_enabled | default(false) | bool)
+          - not (postgresql_dr_enabled | default(false) | bool)
+          - not (patroni_synchronous_mode | default(false) | bool)
+          - postgresql_version | default(16) | int == 16
+          - postgresql_port | default(5432) | int == 5432
+          - etcd_client_port | default(2379) | int == 2379
+          - etcd_peer_port | default(2380) | int == 2380
+          - postgres_cluster_vip == hostvars[groups['postgresql_nodes'][0]].postgres_cluster_vip
+          - reconcile_scope == (hostvars[groups['postgresql_nodes'][0]].postgres_cluster_name | default('pg-lab'))
+          - (patroni_namespace | default('/service/')) == (hostvars[groups['postgresql_nodes'][0]].patroni_namespace | default('/service/'))
+        fail_msg: Unsupported configuration; no mutation is permitted.
+
+    - name: Require existing private credentials before any mutation
+      ansible.builtin.assert:
+        that:
+          - vault_postgres_superuser_password | default('') | length > 0
+          - vault_postgres_replication_password | default('') | length > 0
+          - vault_postgres_rewind_password | default('') | length > 0
+          - vault_patroni_rest_password | default('') | length > 0
+          - vault_keepalived_auth_password | default('') is match('^[A-Za-z0-9]{8}$')
+      no_log: true
+
+    - name: Inspect ownership and data paths without following links
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: false
+      loop:
+        - /etc/patroni/.lab-bootstrap-owner
+        - /etc/patroni/patroni.yml
+        - "{{ reconcile_data }}"
+        - "{{ reconcile_data }}/PG_VERSION"
+        - /etc/postgresql/16/main
+        - "{{ postgres_mount_point | default('/var/lib/postgresql') }}/16/main"
+        - /etc/postgresql-ha/lb-managed-v1
+        - /etc/haproxy/haproxy.cfg
+        - /etc/keepalived/keepalived.conf
+      register: reconcile_paths
+
+    - name: Read database ownership marker
+      ansible.builtin.slurp:
+        src: /etc/patroni/.lab-bootstrap-owner
+      register: reconcile_marker
+      when: reconcile_paths.results[0].stat.isreg | default(false)
+
+    - name: Read LB ownership marker
+      ansible.builtin.slurp:
+        src: /etc/postgresql-ha/lb-managed-v1
+      register: reconcile_lb_marker
+      when: reconcile_paths.results[6].stat.isreg | default(false)
+
+    - name: Refuse unknown local data and configuration
+      ansible.builtin.assert:
+        that:
+          - not (reconcile_paths.results | map(attribute='stat') | selectattr('islnk', 'defined') | selectattr('islnk') | list | length > 0)
+          - not reconcile_paths.results[4].stat.exists
+          - not reconcile_paths.results[5].stat.exists
+          - not reconcile_paths.results[0].stat.exists or (reconcile_paths.results[0].stat.isreg | default(false) and reconcile_paths.results[0].stat.uid == 0 and reconcile_paths.results[0].stat.mode == '0600')
+          - not reconcile_paths.results[0].stat.exists or (reconcile_marker.content | default('') | b64decode | trim) == reconcile_owner
+          - reconcile_paths.results[0].stat.exists or not (reconcile_paths.results[1].stat.exists or reconcile_paths.results[2].stat.exists or reconcile_paths.results[3].stat.exists)
+          - not reconcile_paths.results[6].stat.exists or (reconcile_paths.results[6].stat.isreg | default(false) and reconcile_paths.results[6].stat.uid == 0 and reconcile_paths.results[6].stat.mode == '0644')
+          - not reconcile_paths.results[6].stat.exists or (reconcile_lb_marker.content | default('') | b64decode | trim) == 'lb-managed-v1'
+          - reconcile_paths.results[6].stat.exists or not (reconcile_paths.results[7].stat.exists or reconcile_paths.results[8].stat.exists)
+        fail_msg: Refusing unowned PostgreSQL or load balancer state.
+
+    - name: Observe local services
+      ansible.builtin.command: "systemctl is-active {{ item }}"
+      loop: [patroni, haproxy, keepalived, postgresql]
+      register: reconcile_services
+      changed_when: false
+      failed_when: false
+
+    - name: Observe IPv4 ownership
+      ansible.builtin.command:
+        argv: [ip, -o, -4, addr, show]
+      register: reconcile_ip
+      changed_when: false
+
+    - name: Observe local database and proxy listeners
+      ansible.builtin.command:
+        argv: [ss, -H, -ltn, "sport = :{{ postgresql_port | default(5432) }}"]
+      register: reconcile_listeners
+      changed_when: false
+
+    - name: Reject unowned running services and listeners
+      ansible.builtin.assert:
+        that:
+          - reconcile_services.results[3].rc != 0
+          - reconcile_paths.results[0].stat.exists or reconcile_services.results[0].rc != 0
+          - reconcile_paths.results[6].stat.exists or (reconcile_services.results[1].rc != 0 and reconcile_services.results[2].rc != 0)
+          - reconcile_paths.results[0].stat.exists or reconcile_paths.results[6].stat.exists or reconcile_listeners.stdout | trim | length == 0
+          - reconcile_paths.results[6].stat.exists or (reconcile_ip.stdout | regex_search('inet ' ~ (postgres_cluster_vip | regex_escape) ~ '/')) is none
+
+- name: Verify the existing etcd cluster before any database recovery
+  hosts: "{{ groups['etcd_nodes'][0] }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Reuse existing read-only membership and endpoint checks
+      ansible.builtin.include_role:
+        name: etcd
+        tasks_from: verify
+    - name: Require matching cluster identities and voting members
+      ansible.builtin.assert:
+        that:
+          - etcd_members | selectattr('isLearner', 'defined') | selectattr('isLearner') | list | length == 0
+          - etcd_statuses | map(attribute='Status.header.cluster_id') | unique | list | length == 1
+          - etcd_statuses | map(attribute='Status.header.member_id') | list | sort == etcd_members | map(attribute='ID') | list | sort
+    - name: Prove every endpoint can commit requests
+      ansible.builtin.command:
+        argv:
+          - etcdctl
+          - "--endpoints=http://{{ groups['etcd_nodes'] | map('extract', hostvars, 'ansible_host') | join(':2379,http://') }}:2379"
+          - endpoint
+          - health
+      environment:
+        ETCDCTL_API: '3'
+      changed_when: false
+    - name: Read existing Patroni initialize identity
+      ansible.builtin.command:
+        argv:
+          - etcdctl
+          - --endpoints=http://127.0.0.1:2379
+          - get
+          - "{{ patroni_namespace | default('/service/') }}{{ postgres_cluster_name | default('pg-lab') }}/initialize"
+          - --print-value-only
+      environment:
+        ETCDCTL_API: '3'
+      register: reconcile_initialize
+      changed_when: false
+    - name: Refuse to bootstrap an absent or unknown database cluster
+      ansible.builtin.assert:
+        that:
+          - reconcile_initialize.stdout | trim is match('^[0-9]+$')
+
+- name: Calculate the actual recovery plan
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Initialize discovered candidates and desired addresses
+      ansible.builtin.set_fact:
+        reconcile_candidates: []
+        reconcile_addresses: {}
+        reconcile_vip_owners: []
+        reconcile_lb_candidates: []
+    - name: Collect desired database addresses
+      ansible.builtin.set_fact:
+        reconcile_addresses: "{{ reconcile_addresses | combine({item: hostvars[item].ansible_host}) }}"
+      loop: "{{ groups['postgresql_nodes'] }}"
+    - name: Find active managed Patroni observers
+      ansible.builtin.set_fact:
+        reconcile_candidates: "{{ reconcile_candidates + [item] }}"
+      loop: "{{ groups['postgresql_nodes'] }}"
+      when:
+        - hostvars[item].reconcile_services.results[0].rc == 0
+        - hostvars[item].reconcile_paths.results[0].stat.exists
+        - hostvars[item].reconcile_paths.results[1].stat.isreg | default(false)
+        - hostvars[item].reconcile_paths.results[3].stat.isreg | default(false)
+    - name: Count current VIP owners
+      ansible.builtin.set_fact:
+        reconcile_vip_owners: "{{ reconcile_vip_owners + [item] }}"
+      loop: "{{ groups['load_balancer_nodes'] }}"
+      when: (hostvars[item].reconcile_ip.stdout | regex_search('inet ' ~ (hostvars[item].postgres_cluster_vip | regex_escape) ~ '/')) is not none
+    - name: Identify only missing or inactive local endpoint services
+      ansible.builtin.set_fact:
+        reconcile_lb_candidates: "{{ reconcile_lb_candidates + [item] }}"
+      loop: "{{ groups['load_balancer_nodes'] }}"
+      when: hostvars[item].reconcile_services.results[1].rc != 0 or hostvars[item].reconcile_services.results[2].rc != 0
+    - name: Require surviving observers and one existing VIP owner
+      ansible.builtin.assert:
+        that:
+          - reconcile_candidates | length >= 2
+          - reconcile_vip_owners | length == 1
+    - name: Read Patroni topology through a surviving managed host
+      ansible.builtin.command:
+        argv: [patronictl, -c, /etc/patroni/patroni.yml, list, --format, json]
+      delegate_to: "{{ reconcile_candidates[0] }}"
+      connection: ssh
+      become: true
+      register: reconcile_topology
+      changed_when: false
+    - name: Classify supported recovery or no-op state
+      ansible.builtin.set_fact:
+        reconcile_plan: "{{ reconcile_topology.stdout | from_json | reconcile_recovery_plan(reconcile_addresses) }}"
+    - name: Require all reported healthy members to be managed and active
+      ansible.builtin.assert:
+        that:
+          - reconcile_plan.healthy | difference(reconcile_candidates) | length == 0
+          - reconcile_vip_owners[0] in reconcile_plan.healthy
+          - reconcile_vip_owners[0] not in reconcile_lb_candidates
+          - reconcile_lb_candidates | length <= 1
+          - reconcile_plan.missing | length == 0 or reconcile_lb_candidates == reconcile_plan.missing
+    - name: Require nonpreemptive endpoint configuration on the repair target
+      ansible.builtin.assert:
+        that:
+          - hostvars[item].keepalived_nopreempt | default(true) | bool
+      loop: "{{ reconcile_lb_candidates }}"
+    - name: Print selected recovery plan
+      ansible.builtin.debug:
+        var: reconcile_plan
+
+- name: Validate all surviving database identities before any host changes
+  hosts: postgresql_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    reconcile_plan: "{{ hostvars['localhost'].reconcile_plan }}"
+    reconcile_data: "{{ postgres_mount_point | default('/var/lib/postgresql') }}/16/patroni"
+    reconcile_scope: "{{ postgres_cluster_name | default('pg-lab') }}"
+    reconcile_dcs_id: "{{ hostvars[groups['etcd_nodes'][0]].reconcile_initialize.stdout | trim }}"
+  tasks:
+    - name: Verify the surviving database system identity before changing hosts
+      ansible.builtin.command:
+        argv: [runuser, -u, postgres, --, psql, -X, -At, -v, ON_ERROR_STOP=1, -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system();']
+      register: reconcile_local_id
+      changed_when: false
+      when: inventory_hostname in reconcile_plan.healthy
+    - name: Check live Patroni role on every surviving database
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ patroni_rest_port | default(8008) }}/{{ 'primary' if inventory_hostname == reconcile_plan.leader else 'replica' }}"
+        status_code: 200
+        timeout: 5
+      when: inventory_hostname in reconcile_plan.healthy
+    - name: Require surviving local data to belong to the existing DCS identity
+      ansible.builtin.assert:
+        that:
+          - reconcile_local_id.stdout | trim == reconcile_dcs_id
+      when: inventory_hostname in reconcile_plan.healthy
+    - name: Verify existing VIP authentication before any host changes
+      ansible.builtin.command:
+        argv: [psql, -X, -w, -At, -v, ON_ERROR_STOP=1, -h, "{{ postgres_cluster_vip }}", -p, "{{ haproxy_postgresql_port | default(5432) | string }}", -U, "{{ patroni_superuser_username | default('postgres') }}", -d, postgres, -c, 'SELECT NOT pg_is_in_recovery();']
+      environment:
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGCONNECT_TIMEOUT: '5'
+      register: reconcile_pre_sql
+      changed_when: false
+      no_log: true
+      failed_when: reconcile_pre_sql.rc != 0 or reconcile_pre_sql.stdout | trim != 't'
+      when: inventory_hostname in reconcile_plan.healthy
+
+- name: Restore only a missing database member and its local endpoint
+  hosts: postgresql_nodes
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    reconcile_plan: "{{ hostvars['localhost'].reconcile_plan }}"
+    reconcile_data: "{{ postgres_mount_point | default('/var/lib/postgresql') }}/16/patroni"
+    reconcile_scope: "{{ postgres_cluster_name | default('pg-lab') }}"
+    reconcile_dcs_id: "{{ hostvars[groups['etcd_nodes'][0]].reconcile_initialize.stdout | trim }}"
+  tasks:
+    - name: Restore the missing replica without modifying surviving nodes
+      ansible.builtin.include_tasks: tasks/reconcile-replica.yml
+      when: inventory_hostname in reconcile_plan.missing
+    - name: Restore a missing local load balancer
+      ansible.builtin.include_tasks: tasks/reconcile-lb.yml
+      when: inventory_hostname in hostvars['localhost'].reconcile_lb_candidates
+
+- name: Validate the resulting live cluster
+  hosts: postgresql_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    reconcile_dcs_id: "{{ hostvars[groups['etcd_nodes'][0]].reconcile_initialize.stdout | trim }}"
+  tasks:
+    - name: Verify local PostgreSQL system identity
+      ansible.builtin.command:
+        argv: [runuser, -u, postgres, --, psql, -X, -At, -v, ON_ERROR_STOP=1, -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system();']
+      register: reconcile_final_id
+      changed_when: false
+    - name: Assert original database identity on every node
+      ansible.builtin.assert:
+        that:
+          - reconcile_final_id.stdout | trim == reconcile_dcs_id
+    - name: Verify all expected services are running
+      ansible.builtin.command: "systemctl is-active {{ item }}"
+      loop: [etcd, patroni, haproxy, keepalived]
+      changed_when: false
+    - name: Observe final VIP addresses
+      ansible.builtin.command:
+        argv: [ip, -o, -4, addr, show]
+      register: reconcile_final_ip
+      changed_when: false
+    - name: Test authenticated SQL through the RW endpoint from every node
+      ansible.builtin.command:
+        argv: [psql, -X, -w, -At, -v, ON_ERROR_STOP=1, -h, "{{ postgres_cluster_vip }}", -p, "{{ haproxy_postgresql_port | default(5432) | string }}", -U, "{{ patroni_superuser_username | default('postgres') }}", -d, postgres, -c, 'SELECT NOT pg_is_in_recovery();']
+      environment:
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGCONNECT_TIMEOUT: '5'
+      register: reconcile_vip_sql
+      changed_when: false
+      no_log: true
+      retries: 10
+      delay: 3
+      until: reconcile_vip_sql.rc == 0 and reconcile_vip_sql.stdout | trim == 't'
+    - name: Require the existing three-member topology to be fully streaming
+      ansible.builtin.command:
+        argv: [patronictl, -c, /etc/patroni/patroni.yml, list, --format, json]
+      register: reconcile_final_topology
+      changed_when: false
+      run_once: true
+      retries: 60
+      delay: 5
+      until: reconcile_final_topology.rc == 0 and (reconcile_final_topology.stdout | from_json | selectattr('State', 'equalto', 'streaming') | list | length == 2)
+    - name: Validate final membership against desired addresses
+      ansible.builtin.assert:
+        that:
+          - (reconcile_final_topology.stdout | from_json | reconcile_recovery_plan(hostvars['localhost'].reconcile_addresses)).missing | length == 0
+      run_once: true
+
+- name: Verify exclusive VIP ownership
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Count final VIP owners
+      ansible.builtin.set_fact:
+        reconcile_final_owners: []
+    - name: Collect final VIP owners
+      ansible.builtin.set_fact:
+        reconcile_final_owners: "{{ reconcile_final_owners + [item] }}"
+      loop: "{{ groups['load_balancer_nodes'] }}"
+      when: (hostvars[item].reconcile_final_ip.stdout | regex_search('inet ' ~ (hostvars[item].postgres_cluster_vip | regex_escape) ~ '/')) is not none
+    - name: Require exactly one RW VIP owner
+      ansible.builtin.assert:
+        that:
+          - reconcile_final_owners | length == 1

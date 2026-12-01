@@ -1,0 +1,41 @@
+---
+- name: Refuse LB activation unless local PostgreSQL is healthy
+  ansible.builtin.uri:
+    url: "http://{{ ansible_host }}:{{ patroni_rest_port | default(8008) }}/health"
+    status_code: 200
+    timeout: 5
+
+- name: Require LB placement to remain unchanged and nonpreemptive
+  ansible.builtin.assert:
+    that:
+      - inventory_hostname in groups['load_balancer_nodes']
+      - keepalived_nopreempt | default(true) | bool
+      - hostvars['localhost'].reconcile_vip_owners[0] != inventory_hostname
+
+- name: Gather interface facts only for the recovering LB
+  ansible.builtin.setup:
+    gather_subset: [network]
+
+- name: Create existing managed LB marker directory
+  ansible.builtin.file:
+    path: /etc/postgresql-ha
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Record LB ownership before installing its roles
+  ansible.builtin.copy:
+    dest: /etc/postgresql-ha/lb-managed-v1
+    content: "lb-managed-v1\n"
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Restore HAProxy on the recovering LB only
+  ansible.builtin.include_role:
+    name: haproxy
+
+- name: Restore Keepalived on the recovering LB only
+  ansible.builtin.include_role:
+    name: keepalived

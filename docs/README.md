@@ -14,6 +14,7 @@
 - [پیش‌نیازها و preflight](preflight.md)
 - [اعتبارسنجی](validation.md)
 - [مرجع تنظیمات](configuration-reference.md)
+- [استقرار اولیه Load Balancer مبتنی بر Inventory](load-balancer-placement-lab.md)
 
 ## عملیات و بازیابی
 

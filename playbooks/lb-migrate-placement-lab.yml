@@ -1,0 +1,656 @@
+---
+# Lab-only, planned-outage transition of the EXISTING RW VIP from managed
+# co-located LB nodes to independently managed dedicated LB nodes.
+# PostgreSQL, Patroni, etcd and data volumes are never managed here.
+# Usage requires a PRIVATE inventory that keeps *both* sets of hosts visible:
+# previous_load_balancer_nodes (old) and load_balancer_nodes (new).
+- ansible.builtin.import_playbook: inventory-preflight.yml
+
+- name: Refuse unsafe migration plans before connecting to any machines
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require explicit maintenance-window approval and disjoint placement
+      ansible.builtin.assert:
+        that:
+          - lb_migration_approved | default(false) | bool
+          - groups.get('previous_load_balancer_nodes', []) | length == 3
+          - groups.get('previous_load_balancer_nodes', []) | sort == groups['postgresql_nodes'] | sort
+          - groups.get('load_balancer_nodes', []) | length >= 2
+          - groups.get('previous_load_balancer_nodes', []) | intersect(groups['load_balancer_nodes']) | length == 0
+          - groups.get('postgresql_nodes', []) | intersect(groups['load_balancer_nodes']) | length == 0
+          - groups.get('etcd_nodes', []) | intersect(groups['load_balancer_nodes']) | length == 0
+          - not (postgresql_dr_enabled | default(false) | bool)
+          - not (patroni_rest_tls_enabled | default(false) | bool)
+          - not (postgresql_tls_activation_enabled | default(false) | bool)
+          - postgres_cluster_vip is defined
+          - postgres_cluster_vip_prefix is defined
+        fail_msg: >-
+          This lab migration only supports all three existing PostgreSQL/etcd LB
+          hosts moving to at least two dedicated LB hosts with an approved
+          short outage. Keep both groups in inventory; never run the bootstrap
+          playbook as a migration tool. TLS and DR need their own rollout.
+
+    - name: Require both secrets before any remote mutation
+      ansible.builtin.assert:
+        that:
+          - vault_keepalived_auth_password | default('') | string is match('^[A-Za-z0-9]{8}$')
+          - vault_postgres_superuser_password is defined
+          - vault_postgres_superuser_password | string | length > 0
+      no_log: true
+
+- name: Establish existing and target LB ownership and refuse an unsafe cutover
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    old_lbs: "{{ groups['previous_load_balancer_nodes'] }}"
+    new_lbs: "{{ groups['load_balancer_nodes'] }}"
+    vip_search: "{{ 'inet ' ~ (postgres_cluster_vip | regex_escape) ~ '/' }}"
+  tasks:
+    - name: Observe former LB Keepalived states without changing them
+      ansible.builtin.command:
+        argv: [systemctl, is-active, keepalived]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs }}"
+      changed_when: false
+      failed_when: false
+      register: migrate_old_vrrp_states
+
+    - name: Observe new LB Keepalived states without changing them
+      ansible.builtin.command:
+        argv: [systemctl, is-active, keepalived]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ new_lbs }}"
+      changed_when: false
+      failed_when: false
+      register: migrate_new_vrrp_states
+
+    - name: Read VIP ownership on every previous and new LB
+      ansible.builtin.command:
+        argv: [ip, -o, -4, addr, show]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs + new_lbs }}"
+      changed_when: false
+      register: migrate_initial_vips
+
+    - name: Summarize actual ownership and live service states
+      ansible.builtin.set_fact:
+        migrate_initial_owners: >-
+          {{ migrate_initial_vips.results
+             | selectattr('stdout', 'search', vip_search)
+             | map(attribute='item') | list }}
+        migrate_old_running: >-
+          {{ migrate_old_vrrp_states.results
+             | selectattr('rc', 'equalto', 0) | map(attribute='item') | list }}
+        migrate_new_running: >-
+          {{ migrate_new_vrrp_states.results
+             | selectattr('rc', 'equalto', 0) | map(attribute='item') | list }}
+
+    - name: Classify an initial or previously completed migration safely
+      ansible.builtin.set_fact:
+        migrate_is_initial: >-
+          {{ (migrate_old_running | length == old_lbs | length)
+             and (migrate_new_running | length == 0)
+             and (migrate_initial_owners | length == 1)
+             and (migrate_initial_owners[0] in old_lbs) }}
+        migrate_already_complete: >-
+          {{ (migrate_old_running | length == 0)
+             and (migrate_new_running | length == new_lbs | length)
+             and (migrate_initial_owners | length == 1)
+             and (migrate_initial_owners[0] in new_lbs) }}
+
+    - name: Reject ambiguous, overlapping, or partially recovered VIP states
+      ansible.builtin.assert:
+        that:
+          - migrate_is_initial | bool or migrate_already_complete | bool
+        fail_msg: >-
+          Neither a healthy old-only deployment nor a completed new-only
+          deployment was found. DO NOT force the playbook: determine actual
+          VIP ownership and use the documented manual recovery procedure.
+
+    - name: Inspect old LB ownership markers before migration
+      ansible.builtin.stat:
+        path: /etc/postgresql-ha/lb-managed-v1
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs }}"
+      when: migrate_is_initial | bool
+      register: migrate_old_markers
+
+    - name: Require each old LB to bear the managed marker
+      ansible.builtin.assert:
+        that:
+          - item.stat.isreg | default(false)
+        fail_msg: "Old LB {{ item.item }} lacks the marker; refuse service changes."
+      loop: "{{ migrate_old_markers.results }}"
+      when: migrate_is_initial | bool
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Read old project markers before migration
+      ansible.builtin.slurp:
+        src: /etc/postgresql-ha/lb-managed-v1
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs }}"
+      when: migrate_is_initial | bool
+      register: migrate_old_marker_contents
+
+    - name: Refuse foreign or invalid old markers
+      ansible.builtin.assert:
+        that:
+          - item.content | b64decode | trim == 'lb-managed-v1'
+      loop: "{{ migrate_old_marker_contents.results }}"
+      when: migrate_is_initial | bool
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Read old Keepalived configurations without disclosing credentials
+      ansible.builtin.slurp:
+        src: /etc/keepalived/keepalived.conf
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs }}"
+      when: migrate_is_initial | bool
+      register: migrate_old_keepalived_configs
+      no_log: true
+
+    - name: Refuse an unexpected former VRRP instance or VIP
+      ansible.builtin.assert:
+        that:
+          - "'vrrp_instance VI_POSTGRESQL' in (item.content | b64decode)"
+          - "(postgres_cluster_vip ~ '/') in (item.content | b64decode)"
+      loop: "{{ migrate_old_keepalived_configs.results }}"
+      when: migrate_is_initial | bool
+      no_log: true
+
+    - name: Require former HAProxy still works before initial migration
+      ansible.builtin.command:
+        argv: [systemctl, is-active, haproxy]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs }}"
+      changed_when: false
+      when: migrate_is_initial | bool
+
+    - name: Inspect destination ownership markers
+      ansible.builtin.stat:
+        path: /etc/postgresql-ha/lb-managed-v1
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ new_lbs }}"
+      register: migrate_new_markers
+
+    - name: Inspect HAProxy and Keepalived configs on destination hosts
+      ansible.builtin.stat:
+        path: "{{ item.1 }}"
+      become: true
+      delegate_to: "{{ item.0 }}"
+      loop: "{{ new_lbs | product(['/etc/haproxy/haproxy.cfg', '/etc/keepalived/keepalived.conf']) | list }}"
+      register: migrate_new_configs
+
+    - name: Refuse unmarked existing service configs on destination hosts
+      ansible.builtin.assert:
+        that:
+          - >-
+            (migrate_new_markers.results
+             | selectattr('item', 'equalto', item.item.0)
+             | first).stat.isreg | default(false)
+            or not item.stat.exists
+        fail_msg: "Unmanaged LB config on {{ item.item.0 }}; abort."
+      loop: "{{ migrate_new_configs.results }}"
+      loop_control:
+        label: "{{ item.item.0 }}:{{ item.item.1 }}"
+
+    - name: Read markers on previously prepared dedicated LBs
+      ansible.builtin.slurp:
+        src: /etc/postgresql-ha/lb-managed-v1
+      become: true
+      delegate_to: "{{ item.item }}"
+      loop: "{{ migrate_new_markers.results }}"
+      when: item.stat.isreg | default(false)
+      register: migrate_new_marker_contents
+
+    - name: Require destination marker to be regular if present
+      ansible.builtin.assert:
+        that:
+          - not item.stat.exists or item.stat.isreg | default(false)
+          - not (migrate_already_complete | bool) or item.stat.isreg | default(false)
+      loop: "{{ migrate_new_markers.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Refuse foreign markers on new LBs
+      ansible.builtin.assert:
+        that:
+          - item.content | b64decode | trim == 'lb-managed-v1'
+      loop: "{{ migrate_new_marker_contents.results }}"
+      when: not (item.skipped | default(false))
+      loop_control:
+        label: "{{ item.item.item }}"
+
+    - name: Verify HAProxy on all dedicated LBs after a completed migration
+      ansible.builtin.command:
+        argv: [systemctl, is-active, haproxy]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ new_lbs }}"
+      changed_when: false
+      when: migrate_already_complete | bool
+
+    - name: Prove an already-completed migration still serves real RW SQL
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -h
+          - "{{ postgres_cluster_vip }}"
+          - -p
+          - "{{ haproxy_postgresql_port | default(5432) | string }}"
+          - -U
+          - "{{ patroni_superuser_username | default('postgres') }}"
+          - -d
+          - postgres
+          - -Atc
+          - "SELECT NOT pg_is_in_recovery();"
+      environment:
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGSSLMODE: prefer
+        PGCONNECT_TIMEOUT: '5'
+      become: true
+      delegate_to: "{{ new_lbs[0] }}"
+      register: migrate_completed_sql
+      changed_when: false
+      failed_when: migrate_completed_sql.rc != 0 or migrate_completed_sql.stdout | trim != 't'
+      no_log: true
+      when: migrate_already_complete | bool
+
+- name: Recheck the Patroni leader and replication before preparing new LBs
+  hosts: "{{ groups['postgresql_nodes'][0] }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Skip unnecessary Patroni checks for an already verified cutover
+      ansible.builtin.meta: end_play
+      when: hostvars['localhost'].migrate_already_complete | bool
+
+    - name: Query Patroni topology without changing it
+      ansible.builtin.command:
+        argv: [patronictl, -c, /etc/patroni/patroni.yml, list, --format, json]
+      register: migrate_patroni_raw
+      changed_when: false
+
+    - name: Record the only running primary
+      ansible.builtin.set_fact:
+        migrate_patroni_members: "{{ migrate_patroni_raw.stdout | from_json }}"
+        migrate_patroni_leaders: "{{ migrate_patroni_raw.stdout | from_json | selectattr('Role', 'equalto', 'Leader') | selectattr('State', 'equalto', 'running') | map(attribute='Member') | list }}"
+
+    - name: Fail closed on missing or degraded members
+      ansible.builtin.assert:
+        that:
+          - migrate_patroni_members | length == groups['postgresql_nodes'] | length
+          - migrate_patroni_members | map(attribute='Member') | list | sort == groups['postgresql_nodes'] | sort
+          - migrate_patroni_leaders | length == 1
+          - migrate_patroni_members | selectattr('State', 'equalto', 'streaming') | list | length == (groups['postgresql_nodes'] | length - 1)
+
+- name: Prepare the dedicated LBs WITHOUT starting their VRRP processes
+  hosts: load_balancer_nodes
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+  serial: 1
+  vars:
+    migrate_primary_member: "{{ hostvars[groups['postgresql_nodes'][0]].migrate_patroni_leaders[0] }}"
+    migrate_primary_ip: "{{ hostvars[migrate_primary_member].ansible_host }}"
+  tasks:
+    - name: Skip destination preparation after an already completed cutover
+      ansible.builtin.meta: end_play
+      when: hostvars['localhost'].migrate_already_complete | bool
+
+    - name: Install PostgreSQL client on new LBs only
+      ansible.builtin.apt:
+        name: "postgresql-client-{{ postgresql_version | default(16) }}"
+        state: present
+        policy_rc_d: 101
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Prove new LB can reach the Patroni primary health endpoint
+      ansible.builtin.uri:
+        url: "http://{{ migrate_primary_ip }}:{{ patroni_rest_port | default(8008) }}/primary"
+        status_code: 200
+        timeout: 5
+      changed_when: false
+
+    - name: Prove authenticated SQL access from the dedicated LB to primary
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -h
+          - "{{ migrate_primary_ip }}"
+          - -p
+          - "{{ postgresql_port | default(5432) | string }}"
+          - -U
+          - "{{ patroni_superuser_username | default('postgres') }}"
+          - -d
+          - postgres
+          - -Atc
+          - "SELECT NOT pg_is_in_recovery();"
+      environment:
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGSSLMODE: prefer
+        PGCONNECT_TIMEOUT: '5'
+      register: migrate_sql_preflight
+      changed_when: false
+      failed_when: migrate_sql_preflight.rc != 0 or (migrate_sql_preflight.stdout | trim) != 't'
+      no_log: true
+
+    - name: Create project marker directory
+      ansible.builtin.file:
+        path: /etc/postgresql-ha
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Mark dedicated LB ownership for safe reruns
+      ansible.builtin.copy:
+        content: "lb-managed-v1\n"
+        dest: /etc/postgresql-ha/lb-managed-v1
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Apply the existing HAProxy role (dedicated LB only)
+      ansible.builtin.include_role:
+        name: haproxy
+
+    - name: Apply pending HAProxy reload while old VIP remains available
+      ansible.builtin.meta: flush_handlers
+
+    - name: Stage Keepalived using its role defaults without starting VRRP
+      ansible.builtin.include_role:
+        name: keepalived
+        tasks_from: prepare-migration
+
+    - name: Validate new HAProxy configuration
+      ansible.builtin.command:
+        argv: [haproxy, -c, -f, /etc/haproxy/haproxy.cfg]
+      changed_when: false
+
+    - name: Confirm HAProxy is active and new VRRP stays stopped
+      ansible.builtin.command:
+        argv: [systemctl, is-active, "{{ item }}"]
+      loop: [haproxy, keepalived]
+      register: migrate_prepared_service_state
+      changed_when: false
+      failed_when: >-
+        (item == 'haproxy' and migrate_prepared_service_state.rc != 0)
+        or (item == 'keepalived' and migrate_prepared_service_state.rc == 0)
+
+- name: Perform an ordered, recoverable planned-outage VIP cutover
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    old_lbs: "{{ groups['previous_load_balancer_nodes'] }}"
+    new_lbs: "{{ groups['load_balancer_nodes'] }}"
+    vip_search: "{{ 'inet ' ~ (postgres_cluster_vip | regex_escape) ~ '/' }}"
+    vip_port: "{{ haproxy_postgresql_port | default(5432) | string }}"
+  tasks:
+    - name: Confirm migration already completed with no remote mutations
+      ansible.builtin.debug:
+        msg: 'VIP is already on dedicated LBs; authenticated SQL was verified. No changes needed.'
+      when: migrate_already_complete | bool
+
+    - name: Skip disruption for a previously completed migration
+      ansible.builtin.meta: end_play
+      when: migrate_already_complete | bool
+
+    - name: Reconfirm old VIP ownership immediately before disruption
+      ansible.builtin.command:
+        argv: [ip, -o, -4, addr, show]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs + new_lbs }}"
+      changed_when: false
+      register: migrate_vips_immediate
+
+    - name: Refuse any change of VIP ownership during preparation
+      ansible.builtin.assert:
+        that:
+          - >-
+            (migrate_vips_immediate.results
+             | selectattr('stdout', 'search', vip_search) | list | length) == 1
+          - >-
+            (migrate_vips_immediate.results
+             | selectattr('stdout', 'search', vip_search)
+             | map(attribute='item') | first) in old_lbs
+
+    - name: Verify all new Keepalived processes remain inactive
+      ansible.builtin.command:
+        argv: [systemctl, is-active, keepalived]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ new_lbs }}"
+      register: migrate_last_new_states
+      failed_when: false
+      changed_when: false
+
+    - name: Refuse cutover if any new VRRP process has started
+      ansible.builtin.assert:
+        that:
+          - item.rc != 0
+      loop: "{{ migrate_last_new_states.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+
+    - name: Migrate VIP with automatic ordered rollback on a normal task failure
+      block:
+        - name: Stop and disable ALL old Keepalived instances first
+          ansible.builtin.systemd_service:
+            name: keepalived
+            state: stopped
+            enabled: false
+          become: true
+          delegate_to: "{{ item }}"
+          loop: "{{ old_lbs }}"
+
+        - name: Observe VIP absence on both groups BEFORE starting new VRRP
+          ansible.builtin.command:
+            argv: [ip, -o, -4, addr, show]
+          become: true
+          delegate_to: "{{ item }}"
+          loop: "{{ old_lbs + new_lbs }}"
+          register: migrate_vips_between_groups
+          changed_when: false
+
+        - name: Require zero VIP owners after stopping the old group
+          ansible.builtin.assert:
+            that:
+              - >-
+                (migrate_vips_between_groups.results
+                 | selectattr('stdout', 'search', vip_search) | list | length) == 0
+            fail_msg: >-
+              Old VIP still exists, or was prematurely claimed by a new LB;
+              do NOT start the new VRRP group.
+
+        - name: Activate dedicated Keepalived instances only after zero owners
+          ansible.builtin.systemd_service:
+            name: keepalived
+            state: started
+            enabled: true
+          become: true
+          delegate_to: "{{ item }}"
+          loop: "{{ new_lbs }}"
+
+        - name: Wait for VIP to become reachable from one dedicated LB
+          ansible.builtin.wait_for:
+            host: "{{ postgres_cluster_vip }}"
+            port: "{{ vip_port | int }}"
+            timeout: 60
+          delegate_to: "{{ new_lbs[0] }}"
+
+        - name: Count VIP owners on all old and new nodes after cutover
+          ansible.builtin.command:
+            argv: [ip, -o, -4, addr, show]
+          become: true
+          delegate_to: "{{ item }}"
+          loop: "{{ old_lbs + new_lbs }}"
+          register: migrate_vips_after_cutover
+          changed_when: false
+
+        - name: Require exactly one new owner and no old owner
+          ansible.builtin.assert:
+            that:
+              - >-
+                (migrate_vips_after_cutover.results
+                 | selectattr('stdout', 'search', vip_search)
+                 | list | length) == 1
+              - >-
+                (migrate_vips_after_cutover.results
+                 | selectattr('stdout', 'search', vip_search)
+                 | map(attribute='item') | first) in new_lbs
+
+        - name: Prove authenticated SQL through the RW VIP after moving it
+          ansible.builtin.command:
+            argv:
+              - psql
+              - -X
+              - -v
+              - ON_ERROR_STOP=1
+              - -h
+              - "{{ postgres_cluster_vip }}"
+              - -p
+              - "{{ vip_port }}"
+              - -U
+              - "{{ patroni_superuser_username | default('postgres') }}"
+              - -d
+              - postgres
+              - -Atc
+              - "SELECT NOT pg_is_in_recovery();"
+          environment:
+            PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+            PGSSLMODE: prefer
+            PGCONNECT_TIMEOUT: '5'
+          become: true
+          delegate_to: "{{ new_lbs[0] }}"
+          register: migrate_vip_sql
+          changed_when: false
+          retries: 15
+          delay: 2
+          until: migrate_vip_sql.rc == 0 and (migrate_vip_sql.stdout | trim) == 't'
+          no_log: true
+
+        - name: Announce verified cutover (legacy HAProxy deliberately left untouched)
+          ansible.builtin.debug:
+            msg: >-
+              RW VIP cutover verified. Keep old HAProxy configuration untouched
+              until a separately approved and verified cleanup playbook is run.
+
+      rescue:
+        - name: STOP NEW VRRP first; never restart old while new VRRP may run
+          ansible.builtin.systemd_service:
+            name: keepalived
+            state: stopped
+            enabled: false
+          become: true
+          delegate_to: "{{ item }}"
+          loop: "{{ new_lbs }}"
+
+        - name: Inspect VIP after stopping new VRRP to guard rollback
+          ansible.builtin.command:
+            argv: [ip, -o, -4, addr, show]
+          become: true
+          delegate_to: "{{ item }}"
+          loop: "{{ new_lbs }}"
+          register: migrate_rollback_new_vips
+          changed_when: false
+
+        - name: Never restart old Keepalived if any new VIP remains
+          ansible.builtin.assert:
+            that:
+              - >-
+                (migrate_rollback_new_vips.results
+                 | selectattr('stdout', 'search', vip_search) | list | length) == 0
+            fail_msg: >-
+              A dedicated LB still owns VIP. Operator intervention required;
+              refusing unsafe old-group restart.
+
+        - name: Restore all old Keepalived instances after new VIP disappears
+          ansible.builtin.systemd_service:
+            name: keepalived
+            state: started
+            enabled: true
+          become: true
+          delegate_to: "{{ item }}"
+          loop: "{{ old_lbs }}"
+
+        - name: Inspect old and new VIP ownership after rollback
+          ansible.builtin.command:
+            argv: [ip, -o, -4, addr, show]
+          become: true
+          delegate_to: "{{ item }}"
+          loop: "{{ old_lbs + new_lbs }}"
+          register: migrate_rollback_vips
+          changed_when: false
+
+        - name: Require exactly one old VIP owner after rollback
+          ansible.builtin.assert:
+            that:
+              - >-
+                (migrate_rollback_vips.results
+                 | selectattr('stdout', 'search', vip_search) | list | length) == 1
+              - >-
+                (migrate_rollback_vips.results
+                 | selectattr('stdout', 'search', vip_search)
+                 | map(attribute='item') | first) in old_lbs
+            fail_msg: "Rollback ownership is not yet healthy; investigate immediately."
+
+        - name: Verify authenticated SQL via restored old VIP
+          ansible.builtin.command:
+            argv:
+              - psql
+              - -X
+              - -v
+              - ON_ERROR_STOP=1
+              - -h
+              - "{{ postgres_cluster_vip }}"
+              - -p
+              - "{{ vip_port }}"
+              - -U
+              - "{{ patroni_superuser_username | default('postgres') }}"
+              - -d
+              - postgres
+              - -Atc
+              - "SELECT NOT pg_is_in_recovery();"
+          environment:
+            PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+            PGSSLMODE: prefer
+            PGCONNECT_TIMEOUT: '5'
+          become: true
+          delegate_to: "{{ old_lbs[0] }}"
+          register: migrate_rollback_sql
+          changed_when: false
+          retries: 15
+          delay: 2
+          until: migrate_rollback_sql.rc == 0 and (migrate_rollback_sql.stdout | trim) == 't'
+          no_log: true
+
+        - name: Fail the migration even after successful automatic rollback
+          ansible.builtin.fail:
+            msg: >-
+              Planned cutover FAILED and the old VIP was restored with SQL
+              validation. Check failure details before another attempt.

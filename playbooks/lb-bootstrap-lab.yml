@@ -1,0 +1,298 @@
+---
+# Initial LB deployment, independent of the older site.yml/deploy.yml.
+# This playbook never moves/removes an existing LB role. A separate approved
+# migration is required if former LB hosts still own services or a VIP.
+- ansible.builtin.import_playbook: inventory-preflight.yml
+
+- name: Require approval and safe lab policy before contacting any nodes
+  hosts: localhost
+  gather_facts: false
+  connection: local
+  any_errors_fatal: true
+  tasks:
+    - name: Reject unapproved initial load-balancer deployment
+      ansible.builtin.assert:
+        that:
+          - lb_lab_deploy_approved | default(false) | bool
+          - (groups.get('load_balancer_nodes', []) | length) >= 2
+          - not (postgresql_dr_enabled | default(false) | bool)
+          - not (patroni_rest_tls_enabled | default(false) | bool)
+          - not (postgresql_tls_activation_enabled | default(false) | bool)
+        fail_msg: >-
+          Initial lab LB deployment needs lb_lab_deploy_approved=true.
+          TLS-enabled and DR configurations require a separate reviewed rollout.
+
+    - name: Require an externally supplied Keepalived authentication secret
+      ansible.builtin.assert:
+        that:
+          - vault_keepalived_auth_password | default('') | string is match('^[A-Za-z0-9]{8}$')
+          - "'CHANGE_ME' not in (vault_keepalived_auth_password | default('') | string)"
+        fail_msg: >-
+          Configure vault_keepalived_auth_password in a PRIVATE Ansible Vault.
+      no_log: true
+
+- name: Discover existing Keepalived ownership before any LB changes
+  hosts: "{{ (groups.get('postgresql_nodes', []) + groups.get('etcd_nodes', []) + groups.get('load_balancer_nodes', [])) | unique | join(':') }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Inspect Ansible ownership marker
+      ansible.builtin.stat:
+        path: /etc/postgresql-ha/lb-managed-v1
+      register: lb_existing_marker
+
+    - name: Read existing LB ownership marker when present
+      ansible.builtin.slurp:
+        src: /etc/postgresql-ha/lb-managed-v1
+      register: lb_existing_marker_content
+      when: lb_existing_marker.stat.isreg | default(false)
+
+    - name: Refuse an invalid or foreign LB ownership marker
+      ansible.builtin.assert:
+        that:
+          - not (lb_existing_marker.stat.exists | bool) or (lb_existing_marker.stat.isreg | default(false) | bool)
+          - >-
+            not (lb_existing_marker.stat.exists | bool)
+            or ((lb_existing_marker_content.content | b64decode | trim) == 'lb-managed-v1')
+        fail_msg: >-
+          Existing LB marker on {{ inventory_hostname }} does not match the
+          managed-lb-v1 ownership contract; refusing takeover or cleanup.
+
+    - name: Observe any active Keepalived instance
+      ansible.builtin.command: systemctl is-active keepalived
+      register: lb_existing_keepalived
+      changed_when: false
+      failed_when: false
+
+    - name: Observe any active HAProxy instance
+      ansible.builtin.command: systemctl is-active haproxy
+      register: lb_existing_haproxy
+      changed_when: false
+      failed_when: false
+
+    - name: Inspect existing IPv4 ownership without changing interfaces
+      ansible.builtin.command:
+        argv: [ip, -o, -4, addr, show]
+      register: lb_existing_ip_addresses
+      changed_when: false
+
+    - name: Refuse a previously managed or running LB outside the desired group
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname in groups['load_balancer_nodes'] or not (lb_existing_marker.stat.exists | bool)
+          - inventory_hostname in groups['load_balancer_nodes'] or lb_existing_keepalived.rc != 0
+          - inventory_hostname in groups['load_balancer_nodes'] or lb_existing_haproxy.rc != 0
+          - >-
+            inventory_hostname in groups['load_balancer_nodes']
+            or (lb_existing_ip_addresses.stdout
+                | regex_search('inet ' ~ (postgres_cluster_vip | regex_escape) ~ '/')) is none
+        fail_msg: >-
+          Old load-balancer ownership is still present on {{ inventory_hostname }}.
+          Initial LB deployment must not create an overlapping VIP. Run the
+          separately approved maintenance-window migration instead.
+
+    - name: Inspect any existing HAProxy or Keepalived configuration on desired LB
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/haproxy/haproxy.cfg
+        - /etc/keepalived/keepalived.conf
+      register: lb_existing_configs
+      when: inventory_hostname in groups['load_balancer_nodes']
+
+    - name: Refuse to overwrite an unowned existing LB configuration
+      ansible.builtin.assert:
+        that:
+          - (lb_existing_marker.stat.exists | bool) or
+            ((lb_existing_configs.results | selectattr('stat.exists', 'defined') | selectattr('stat.exists') | list | length) == 0)
+          - (lb_existing_marker.stat.exists | bool) or lb_existing_keepalived.rc != 0
+          - (lb_existing_marker.stat.exists | bool) or lb_existing_haproxy.rc != 0
+          - >-
+            (lb_existing_marker.stat.exists | bool)
+            or (lb_existing_ip_addresses.stdout
+                | regex_search('inet ' ~ (postgres_cluster_vip | regex_escape) ~ '/')) is none
+        fail_msg: >-
+          Existing HAProxy/Keepalived installation has no Ansible ownership
+          marker on {{ inventory_hostname }}. Refusing an implicit takeover.
+      when: inventory_hostname in groups['load_balancer_nodes']
+
+- name: Confirm Patroni HA topology before deploying any LB service
+  hosts: "{{ groups['postgresql_nodes'][0] }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Observe Patroni topology through the existing database node
+      ansible.builtin.command:
+        argv: [patronictl, -c, /etc/patroni/patroni.yml, list, --format, json]
+      register: lb_patroni_raw
+      changed_when: false
+
+    - name: Parse Patroni topology and current leader
+      ansible.builtin.set_fact:
+        lb_patroni_topology: "{{ lb_patroni_raw.stdout | from_json }}"
+        lb_patroni_leaders: "{{ lb_patroni_raw.stdout | from_json | selectattr('Role', 'equalto', 'Leader') | selectattr('State', 'equalto', 'running') | map(attribute='Member') | list }}"
+
+    - name: Reject degraded or unexpected Patroni topology
+      ansible.builtin.assert:
+        that:
+          - (lb_patroni_topology | length) == (groups['postgresql_nodes'] | length)
+          - (lb_patroni_topology | map(attribute='Member') | list | sort) == (groups['postgresql_nodes'] | sort)
+          - (lb_patroni_leaders | length) == 1
+          - (lb_patroni_topology | selectattr('State', 'equalto', 'streaming') | list | length) == ((groups['postgresql_nodes'] | length) - 1)
+        fail_msg: >-
+          Patroni is not in the expected one-leader/all-other-streaming state.
+          Do not deploy the VIP until PostgreSQL HA is healthy.
+
+- name: Prepare new LB hosts and prove SQL authentication before starting VRRP
+  hosts: load_balancer_nodes
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+  serial: 1
+  vars:
+    lb_primary_member: "{{ hostvars[groups['postgresql_nodes'][0]].lb_patroni_leaders[0] }}"
+    lb_primary_address: "{{ hostvars[lb_primary_member].ansible_host }}"
+  tasks:
+    - name: Install the PostgreSQL client only (never the database server)
+      ansible.builtin.apt:
+        name: "postgresql-client-{{ postgresql_version | default(16) }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        policy_rc_d: 101
+
+    - name: Prove a real authenticated SQL query from the LB to the current primary
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -h
+          - "{{ lb_primary_address }}"
+          - -p
+          - "{{ postgresql_port | default(5432) | string }}"
+          - -U
+          - "{{ patroni_superuser_username | default('postgres') }}"
+          - -d
+          - postgres
+          - -Atc
+          - "SELECT NOT pg_is_in_recovery();"
+      environment:
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGSSLMODE: prefer
+        PGCONNECT_TIMEOUT: '5'
+      register: lb_direct_sql_probe
+      changed_when: false
+      no_log: true
+      failed_when: lb_direct_sql_probe.rc != 0 or lb_direct_sql_probe.stdout | trim != 't'
+
+    - name: Record that this host is now managed by the LB placement workflow
+      ansible.builtin.file:
+        path: /etc/postgresql-ha
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Write ownership marker for safe future role reconciliation
+      ansible.builtin.copy:
+        content: "lb-managed-v1\n"
+        dest: /etc/postgresql-ha/lb-managed-v1
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Install and validate HAProxy independently of the PostgreSQL nodes
+      ansible.builtin.include_role:
+        name: haproxy
+
+- name: Start and validate the Keepalived endpoint one host at a time
+  hosts: load_balancer_nodes
+  become: true
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  roles:
+    - role: keepalived
+
+- name: Observe VIP ownership on every declared load balancer
+  hosts: load_balancer_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Read local IPv4 addresses without changing interfaces
+      ansible.builtin.command:
+        argv: [ip, -o, -4, addr, show]
+      register: lb_ipv4_addresses
+      changed_when: false
+
+- name: Assert that exactly one declared LB owns the RW VIP
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Initialize observed VIP owners
+      ansible.builtin.set_fact:
+        lb_observed_vip_owners: []
+
+    - name: Count actual owners of the configured VIP
+      ansible.builtin.set_fact:
+        lb_observed_vip_owners: "{{ lb_observed_vip_owners + [item] }}"
+      loop: "{{ groups['load_balancer_nodes'] }}"
+      when: >-
+        (hostvars[item].lb_ipv4_addresses.stdout
+        | regex_search('inet ' ~ (postgres_cluster_vip | regex_escape) ~ '/')) is not none
+
+    - name: Reject zero or multiple owners of the RW VIP
+      ansible.builtin.assert:
+        that:
+          - lb_observed_vip_owners | length == 1
+        fail_msg: >-
+          Expected exactly one VIP owner among load_balancer_nodes;
+          observed {{ lb_observed_vip_owners | length }}. Inspect the LB configuration
+          and stop before directing application traffic.
+
+- name: Verify RW VIP reaches exactly one writable Patroni leader
+  hosts: "{{ groups['postgresql_nodes'][0] }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Probe a real SQL connection through the newly managed VIP
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -h
+          - "{{ postgres_cluster_vip }}"
+          - -p
+          - "{{ haproxy_postgresql_port | default(5432) | string }}"
+          - -U
+          - "{{ patroni_superuser_username | default('postgres') }}"
+          - -d
+          - postgres
+          - -Atc
+          - "SELECT NOT pg_is_in_recovery();"
+      environment:
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGSSLMODE: prefer
+        PGCONNECT_TIMEOUT: '5'
+      register: lb_vip_sql
+      changed_when: false
+      retries: 20
+      delay: 3
+      until: lb_vip_sql.rc == 0 and (lb_vip_sql.stdout | trim) == 't'
+      no_log: true
+
+    - name: Report the successful RW endpoint validation
+      ansible.builtin.debug:
+        msg: >-
+          PostgreSQL RW VIP routes authenticated SQL to the Patroni primary.
+          This validates the current initial placement, not future LB migration.

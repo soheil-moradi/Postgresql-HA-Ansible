@@ -1,9 +1,5 @@
 # PostgreSQL HA Ansible
 
-> راهنمای فارسی استقرار و عملیات: [راهنمای جامع فارسی](docs/راهنمای-جامع-استقرار-و-عملیات.md)؛
-> برای ساخت کاربر/دیتابیس و TLS نیز [راهنمای دسترسی](docs/راهنمای-ساخت-کاربر-و-دیتابیس.md)
-> و [راهنمای TLS](docs/راهنمای-tls.md) را ببینید.
-
 > **Production reliability patch:** read [the patch rollout guide](docs/production-fixes.md)
 > before running the changed automation. It documents the fixes, optional firewall
 > and pgBackRest workflows, real validation commands and tests not run in the
@@ -19,6 +15,23 @@
 ![Monitoring](https://img.shields.io/badge/Metrics-Prometheus-orange)
 
 > 🐘 A reusable, safety-first Ansible project for building and operating a three-node PostgreSQL high-availability cluster on Ubuntu 24.04 LTS.
+
+## 🔄 Cluster lifecycle — staged single entry point
+
+![Lifecycle](https://img.shields.io/badge/Reconcile-lab%20candidate-orange)
+
+The approved product direction is an inventory-driven, single-command lifecycle:
+prepare a machine, declare its roles in private inventory, and run the same
+Ansible entry point for deployment, scaling, repair and replacement.
+
+**Current scope:** `playbooks/reconcile.yml` is an experimental existing-cluster
+lab recovery slice. It restores a missing PostgreSQL replica and its colocated
+load balancer after etcd recovery has already completed. Fresh deployment,
+scale-in/out, DCS replacement dispatch and independent role migration are not yet
+integrated. The historical capabilities below refer to separate workflows, not to
+production validation of this new entry point.
+
+📖 [Lifecycle contract, machine preparation, safety policy and lab instructions](docs/lifecycle-reconciliation.md)
 
 ## ✨ What this project provides
 

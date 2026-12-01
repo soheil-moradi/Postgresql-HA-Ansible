@@ -1,0 +1,8 @@
+---
+# Inventory may override these per topology. Priority is mandatory per LB.
+keepalived_virtual_router_id: 51
+keepalived_advert_interval: 1
+keepalived_nopreempt: true
+keepalived_interface: "{{ ansible_facts['default_ipv4']['interface'] }}"
+postgres_cluster_vip_prefix: 24
+haproxy_postgresql_port: 5432

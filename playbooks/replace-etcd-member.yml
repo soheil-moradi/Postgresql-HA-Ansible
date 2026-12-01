@@ -1,0 +1,255 @@
+---
+# Phase 1 of node replacement: existing three-voter plaintext etcd lab only.
+# Default is a read-only plan; explicit apply is intentionally separate.
+- ansible.builtin.import_playbook: inventory-preflight.yml
+
+- name: Validate replacement request on controller
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Reject ambiguous replacement requests
+      ansible.builtin.assert:
+        that:
+          - replacement_node | default('') in groups.get('etcd_nodes', [])
+          - groups.get('etcd_nodes', []) | length == 3
+          - groups.get('etcd_nodes', []) | sort == groups.get('postgresql_nodes', []) | sort
+          - replacement_old_member_id | default('') | string is match('^[0-9a-f]{1,16}$')
+          - not ansible_check_mode
+          - ansible_limit | default('') | length == 0
+          - not (etcd_tls_enabled | default(false) | bool)
+        fail_msg: Use the original three-node lab inventory, explicit target and original ID; no --limit or --check.
+
+- name: Replace one lost etcd member without restarting surviving voters
+  hosts: "{{ replacement_node | default('localhost') }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  environment:
+    ETCDCTL_API: '3'
+  vars:
+    recovery_survivors: "{{ groups['etcd_nodes'] | difference([inventory_hostname]) | sort }}"
+    recovery_observer: "{{ recovery_survivors[0] }}"
+    recovery_survivor_endpoints: "{{ 'http://' ~ hostvars[recovery_survivors[0]].ansible_host ~ ':2379,http://' ~ hostvars[recovery_survivors[1]].ansible_host ~ ':2379' }}"
+    recovery_target_endpoint: "http://{{ ansible_host }}:2379"
+    recovery_marker: /etc/postgresql-ha/etcd-replacement-v1.json
+  tasks:
+    - name: Require one literal target and the full controller guard
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname == replacement_node
+          - ansible_play_hosts_all == [replacement_node]
+          - replacement_node in groups['etcd_nodes']
+          - groups['etcd_nodes'] | length == 3
+          - not (etcd_tls_enabled | default(false) | bool)
+          - not ansible_check_mode
+          - ansible_limit | default('') | length == 0
+    - name: Construct the inventory member address map
+      ansible.builtin.set_fact:
+        recovery_host_ips: "{{ recovery_host_ips | default({}) | combine({item: hostvars[item].ansible_host}) }}"
+      loop: "{{ groups['etcd_nodes'] }}"
+    - name: Observe the current cluster before touching any host
+      ansible.builtin.include_tasks: tasks/etcd-replacement-observe.yml
+    - name: Inspect local recovery ownership marker
+      ansible.builtin.stat:
+        path: "{{ recovery_marker }}"
+        follow: false
+      register: recovery_marker_stat
+    - name: Inspect original target data path
+      ansible.builtin.stat:
+        path: /var/lib/etcd/member
+        follow: false
+      register: recovery_local_data
+    - name: Inspect distribution default etcd member path
+      ansible.builtin.stat:
+        path: /var/lib/etcd/default/member
+        follow: false
+      register: recovery_default_data
+    - name: Inspect local etcd configuration before adoption
+      ansible.builtin.stat:
+        path: /etc/default/etcd
+        follow: false
+      register: recovery_local_config
+    - name: Inspect local etcd data root
+      ansible.builtin.stat:
+        path: /var/lib/etcd
+        follow: false
+      register: recovery_data_root
+    - name: Observe listeners on etcd client and peer ports
+      ansible.builtin.command:
+        argv: [ss, -H, -ltn, '( sport = :2379 or sport = :2380 )']
+      register: recovery_local_listeners
+      changed_when: false
+    - name: Observe local etcd service state
+      ansible.builtin.command: systemctl is-active etcd
+      register: recovery_local_service
+      changed_when: false
+      failed_when: recovery_local_service.rc not in [0, 3, 4]
+    - name: Construct exact replacement ownership identity
+      ansible.builtin.set_fact:
+        recovery_identity: "{{ {'cluster_id': recovery_plan.cluster_id, 'old_id': recovery_plan.old_id, 'node': inventory_hostname, 'peer_url': recovery_plan.peer_url} }}"
+    - name: Refuse unknown or unsafe local ownership markers
+      ansible.builtin.assert:
+        that:
+          - not recovery_marker_stat.stat.exists or (recovery_marker_stat.stat.isreg | default(false) and recovery_marker_stat.stat.uid == 0 and recovery_marker_stat.stat.mode == '0600')
+          - not recovery_default_data.stat.exists
+          - not recovery_data_root.stat.exists or recovery_data_root.stat.isdir | default(false)
+          - not recovery_local_config.stat.exists or recovery_local_config.stat.isreg | default(false)
+          - not recovery_local_data.stat.exists or recovery_local_data.stat.isdir | default(false)
+          - recovery_local_service.rc == 0 or recovery_local_listeners.stdout | trim == ''
+          - recovery_marker_stat.stat.exists or not recovery_local_config.stat.exists
+    - name: Read the recorded ownership identity on resumed runs
+      ansible.builtin.slurp:
+        src: "{{ recovery_marker }}"
+      register: recovery_marker_content
+      when: recovery_marker_stat.stat.exists
+    - name: Require the exact prior recovery identity for any resumed membership state
+      ansible.builtin.assert:
+        that:
+          - not recovery_marker_stat.stat.exists or ((recovery_marker_content.content | b64decode | from_json) == recovery_identity)
+          - recovery_plan.state == 'replace' or recovery_marker_stat.stat.exists
+          - recovery_plan.state not in ['replace', 'removed'] or (recovery_local_service.rc != 0 and not recovery_local_data.stat.exists)
+          - recovery_plan.state != 'complete' or (recovery_local_service.rc == 0 and recovery_local_data.stat.isdir | default(false))
+        fail_msg: Ambiguous recovery state. Stop and investigate; do not remove another member or erase data.
+    - name: Observe the existing Patroni cluster without changing services
+      ansible.builtin.command:
+        argv: [patronictl, -c, /etc/patroni/patroni.yml, list, --format, json]
+      delegate_to: "{{ recovery_observer }}"
+      register: recovery_patroni_raw
+      changed_when: false
+    - name: Parse existing PostgreSQL topology
+      ansible.builtin.set_fact:
+        recovery_pg: "{{ recovery_patroni_raw.stdout | from_json }}"
+    - name: Require an existing healthy primary and surviving streaming replica
+      ansible.builtin.assert:
+        that:
+          - (recovery_pg | selectattr('Role', 'equalto', 'Leader') | selectattr('State', 'equalto', 'running') | list | length) == 1
+          - (recovery_pg | selectattr('State', 'equalto', 'streaming') | list | length) == (recovery_pg | length) - 1
+          - (recovery_pg | map(attribute='Member') | list | sort) == (recovery_survivors | sort) or (recovery_plan.state == 'complete' and (recovery_pg | map(attribute='Member') | list | sort) == (groups['postgresql_nodes'] | sort))
+    - name: Check that existing VIP accepts connections before recovery
+      ansible.builtin.command:
+        argv: [pg_isready, -h, "{{ postgres_cluster_vip }}", -p, "{{ haproxy_postgresql_port | default(5432) | string }}", -t, '5']
+      delegate_to: "{{ recovery_observer }}"
+      changed_when: false
+    - name: Report the validated plan and cluster ID
+      ansible.builtin.debug:
+        msg: "{{ recovery_plan }}"
+    - name: End the read-only plan without changes
+      ansible.builtin.meta: end_host
+      when: not (replacement_apply | default(false) | bool)
+    - name: Require explicit operation and backup approvals
+      ansible.builtin.assert:
+        that:
+          - replacement_approved | default(false) | bool
+          - replacement_old_vm_fenced | default(false) | bool
+          - replacement_offcluster_backups_verified | default(false) | bool
+          - replacement_cluster_id | string == recovery_plan.cluster_id
+          - (etcd_data_dir | default('/var/lib/etcd')) == '/var/lib/etcd'
+          - (etcd_client_port | default(2379) | int) == 2379
+          - (etcd_peer_port | default(2380) | int) == 2380
+        fail_msg: Approval, old-VM fencing, verified off-cluster etcd and PostgreSQL backups, and matching cluster ID are required.
+    - name: Record recovery identity before any membership change
+      when: not recovery_marker_stat.stat.exists
+      block:
+        - name: Create private ownership directory
+          ansible.builtin.file:
+            path: /etc/postgresql-ha
+            state: directory
+            owner: root
+            group: root
+            mode: '0755'
+        - name: Persist the replacement operation identity
+          ansible.builtin.copy:
+            dest: "{{ recovery_marker }}"
+            content: "{{ recovery_identity | to_nice_json }}\n"
+            owner: root
+            group: root
+            mode: '0600'
+            force: false
+    - name: Prepare only the replacement server without starting etcd
+      ansible.builtin.include_role:
+        name: etcd
+        tasks_from: prepare-replacement
+      when: recovery_plan.state != 'complete' and recovery_local_service.rc != 0
+    - name: Re-observe membership immediately before mutation
+      ansible.builtin.include_tasks: tasks/etcd-replacement-observe.yml
+    - name: Remove only the approved original lost member
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ recovery_survivor_endpoints }}", '--command-timeout=10s', member, remove, "{{ recovery_plan.old_id }}"]
+      delegate_to: "{{ recovery_observer }}"
+      when: recovery_plan.state == 'replace'
+    - name: Re-observe membership before adding a learner
+      ansible.builtin.include_tasks: tasks/etcd-replacement-observe.yml
+    - name: Register the replacement as a non-voting learner
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ recovery_survivor_endpoints }}", '--command-timeout=10s', member, add, "{{ inventory_hostname }}", "--peer-urls={{ recovery_plan.peer_url }}", --learner]
+      delegate_to: "{{ recovery_observer }}"
+      when: recovery_plan.state == 'removed'
+    - name: Resolve the new member ID from live membership
+      ansible.builtin.include_tasks: tasks/etcd-replacement-observe.yml
+    - name: Require a registered learner or already recovered voter before starting anything
+      ansible.builtin.assert:
+        that:
+          - recovery_plan.state in ['learner', 'complete']
+    - name: Start only the registered replacement learner
+      ansible.builtin.systemd_service:
+        name: etcd
+        state: started
+        enabled: true
+      when: recovery_plan.state == 'learner'
+    - name: Read the replacement endpoint status (learners need not serve normal reads)
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ recovery_target_endpoint }}", '--command-timeout=5s', endpoint, status, '-w', json]
+      changed_when: false
+      register: recovery_target_status
+      retries: 30
+      delay: 2
+      until: recovery_target_status.rc == 0
+    - name: Verify the local member is the newly registered member of this cluster
+      ansible.builtin.assert:
+        that:
+          - (recovery_target_status.stdout | from_json) | etcd_verify_replacement_endpoint(recovery_plan, recovery_target_endpoint)
+    - name: Promote learner only after etcd confirms it has caught up
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ recovery_survivor_endpoints }}", '--command-timeout=5s', member, promote, "{{ recovery_plan.member_id }}"]
+      delegate_to: "{{ recovery_observer }}"
+      register: recovery_promote
+      retries: 60
+      delay: 2
+      until: recovery_promote.rc == 0 or 'can only promote a learner member which is in sync' not in recovery_promote.stderr
+      failed_when: recovery_promote.rc != 0
+      when: recovery_plan.state == 'learner'
+    - name: Re-observe membership after promotion
+      ansible.builtin.include_tasks: tasks/etcd-replacement-observe.yml
+    - name: Require three voting members and a new ID for the replacement
+      ansible.builtin.assert:
+        that:
+          - recovery_plan.state == 'complete'
+          - recovery_plan.member_id != recovery_plan.old_id
+    - name: Verify all three endpoints can commit requests
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ recovery_survivor_endpoints }},{{ recovery_target_endpoint }}", '--command-timeout=5s', endpoint, health]
+      delegate_to: "{{ recovery_observer }}"
+      changed_when: false
+      register: recovery_health
+      retries: 15
+      delay: 2
+      until: recovery_health.rc == 0
+    - name: Verify promoted local endpoint identity
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ recovery_target_endpoint }}", '--command-timeout=5s', endpoint, status, '-w', json]
+      changed_when: false
+      register: recovery_final_status
+    - name: Assert the replacement is a healthy voter
+      ansible.builtin.assert:
+        that:
+          - (recovery_final_status.stdout | from_json) | etcd_verify_replacement_endpoint(recovery_plan, recovery_target_endpoint, true)
+    - name: Recheck the existing VIP without changing services
+      ansible.builtin.command:
+        argv: [pg_isready, -h, "{{ postgres_cluster_vip }}", -p, "{{ haproxy_postgresql_port | default(5432) | string }}", -t, '5']
+      delegate_to: "{{ recovery_observer }}"
+      changed_when: false
+    - name: Report completed etcd recovery without modifying PostgreSQL or VIP
+      ansible.builtin.debug:
+        msg: "etcd replacement verified: {{ recovery_plan.member_id }}. PostgreSQL, Patroni and LB recovery remain separate."
