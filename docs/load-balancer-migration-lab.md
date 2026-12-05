@@ -72,7 +72,7 @@ not claim zero downtime or any RTO/RPO from offline tests.
 
 ## Operator commands (not yet authorized for live use)
 
-All examples run on `gaia`. Create `../lab-migration.yml` in the **private**
+Run all examples on the authorized Ansible controller. Create `../lab-migration.yml` in the **private**
 workspace, based on the documented migration example, with real hosts and
 VIPs. Keep `../patroni-lab-vault.yml` outside the public repository. The old
 `$INV` remains the source of truth for the current running three-node system
@@ -81,7 +81,7 @@ maintenance and backups and verify new VM network/SSH/privileges. Do not run
 competing Ansible deployments on the same hosts.
 
 ```bash
-cd ~/w/postgres/Postgresql-HA-Ansible
+cd /path/to/Postgresql-HA-Ansible
 MIG_INV=../lab-migration.yml
 
 # Controller-only / no machine changes:

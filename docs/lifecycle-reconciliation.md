@@ -1,101 +1,29 @@
 # 🐘 Inventory-driven cluster lifecycle
 
-![Status: staged](https://img.shields.io/badge/Lifecycle-staged-orange)
-![Recovery scope](https://img.shields.io/badge/Reconcile-existing%20lab%20only-blue)
-![Safety](https://img.shields.io/badge/Destructive%20operations-denied-red)
+![Status](https://img.shields.io/badge/Lifecycle-development-orange)
 
-## 🎯 Approved product contract
+## Operator contract and scope
 
-The public interface is a private inventory describing desired placement and one
-Ansible entry point, `playbooks/reconcile.yml`. The operator prepares machines;
-the platform reconciles their roles. Changes to cluster size or placement belong
-in inventory, not in application code or a sequence of manual commands. Secrets
-belong in a private encrypted Vault. Host creation is deliberately outside the
-platform: VMware, KVM, cloud and bare metal are equally valid foundations.
+Use one private inventory with explicit roles (`postgresql_nodes`, `etcd_nodes`, `load_balancer_nodes`), private Vault configuration and one canonical entry point: `playbooks/reconcile.yml`. Prepare machines outside the automation. No routine operator edits to role code, member IDs or individual service configuration should be required. Historical standalone paths remain implementation references, not an alternative deployment contract.
 
-These are **product requirements, not claims that all features are implemented**.
+**This checkpoint is not release-qualified.** Fresh bootstrap, independent placement, automatic three-voter recovery and dual VIP are newly integrated candidates, with offline regression coverage but no real Ansible or multi-node verification in the authoring environment. The earlier isolated lab evidence applies to the older standalone workflows only.
 
-| Requirement | Status in this revision |
-| --- | --- |
-| One entry point and inventory-driven placement | 🧩 Entry point added; bounded recovery slice only |
-| Restore a lost etcd voter | ✅ Separate recovery workflow previously verified in a disposable lab; not dispatched by reconcile yet |
-| Restore a missing PostgreSQL replica and its colocated LB after etcd is healthy | 🧪 Candidate for live testing |
-| No-op when healthy | 🧪 Candidate for live testing |
-| Fresh deployment through reconcile | ⏳ Planned |
-| PostgreSQL and etcd scale-out / scale-in | ⏳ Planned |
-| Independent role placement and migration through reconcile | ⏳ Planned |
-| Resume after an interrupted operation | 🧩 Bounded retry; unknown or partially initialized storage/data stops safely |
-| Production safety, TLS and disaster recovery | ⏳ Not supported by this entry point yet |
+| Workflow | Current boundary |
+|---|---|
+| Fresh cluster | Explicit plaintext-lab approval, no receipt, all core hosts pristine and PG disks verified blank; any ambiguous interrupted bootstrap stops |
+| Existing cluster | Exact role map, original DCS and SQL identity, healthy existing quorum, one leader and at least one streaming replica; at most one missing PG and one inactive LB |
+| Independent placement | Healthy 3/5 etcd voters, at least 3 PG and at least 1 LB; no role changes from recorded topology |
+| Automatic DCS replacement | Three colocated PG/etcd/LB hosts only, two surviving voters, prior pinned identities and scoped fencing/backup evidence |
+| Read endpoint | Opt-in, explicit lag threshold, separate VIP, only Patroni `/replica?lag=...` candidates; same VRRP group; no primary fallback |
+| Membership scaling/role retirement | Deterministic planner and durable controller-local transaction journal are implemented; canonical entry point records topology changes then stops before membership side effects. Executor remains disabled. |
+| Interrupted operations | Atomic receipt plus per-step transaction journal; interrupted side effects become uncertain and require exact live observation before retry. Storage/clone recovery still requires separate qualification. |
+| Production services | Application provisioning, backups/PITR, TLS/firewall/monitoring, DR remain unqualified and not integrated in the canonical path |
 
-## 🏗️ Desired architecture
+## Safe deployment policy
 
-```mermaid
-flowchart TD
-    I[Private inventory and encrypted Vault] --> D[Discover live state]
-    D --> P[Calculate plan and validate safety]
-    P --> G{Supported and safe?}
-    G -->|No| S[Stop without unsafe mutation]
-    G -->|Yes| R[Reconcile only required roles]
-    R --> V[Verify identity quorum replication and SQL]
-    V --> N[Repeat with no unnecessary changes]
-```
+Raw machines must have verified SSH host identities, working SSH/sudo, supported Ubuntu 24.04 LTS, independent storage, approved repositories and network/time policy. Use a single authorized controller and user for the entire cluster. The automation detects and stops on foreign role footprints on declared hosts; it cannot discover undisclosed hosts outside inventory or establish external fencing on its own.
 
-PostgreSQL, etcd, and load balancing are independent roles. Valid target
-architectures include the following (not all are supported by reconcile today):
-
-| Example | PostgreSQL | etcd voters | LB | Machines |
-| --- | ---: | ---: | ---: | ---: |
-| Compact | 3 | 3 | 3 | 3 |
-| Dedicated LB | 3 | 3 | 2 | 5 |
-| Expanded | 5 | 3 | 2 | 7 |
-| Fully dedicated | 3 | 3 | 2 | 8 |
-| Larger dedicated | 5 | 5 | 2 | 12 |
-
-A PostgreSQL replica does not need to be an etcd voter. Prefer odd voter counts
-of at least three; scale etcd separately from PostgreSQL. Each service must meet
-its own availability and capacity requirements. These are example counts, not a
-fixed product limit. Independent placement is a requirement for the completed
-platform, rather than support for arbitrary unsafe topologies.
-
-## 🖥️ Machine preparation — operator responsibility
-
-Before adding or replacing a host, the operator must provide:
-
-- A reachable supported Ubuntu machine with a unique inventory identity, correct
-  management IP, SSH host key verification, Python 3, and working SSH/sudo.
-- An approved package repository reachable from the host, synchronized time, and
-  network access to the declared peer/client/health-check ports. Verify the new
-  SSH host key through a trusted console rather than disabling verification.
-- For a database host, a separate, genuinely empty data disk, preferably using a
-  persistent `/dev/disk/by-id/` identity. Do not create LVM or install cluster
-  services manually on a replacement. Do not reuse an OS disk.
-- For a replacement, confirmation that the lost machine cannot return with its
-  previous identity, addresses, data or VIP. Fencing is mandatory; unreachability
-  alone is not fencing. If a VM is deleted, confirm it cannot be restored and
-  started concurrently. For bare metal use an appropriate power/network fence.
-- Capacity, network and storage prerequisites for the declared roles. Never place
-  secret values, private addresses, inventory or backups in the public repository.
-
-See [the inventory contract](inventory-contract-v1.md) and the generic
-[three-machine inventory](../inventory/examples/topology-3-vm.yml).
-
-## 🧪 Current supported recovery slice
-
-This first `reconcile.yml` implementation is limited to an existing, plaintext,
-asynchronous PostgreSQL 16 lab with exactly three colocated database, etcd and LB
-hosts. It requires three reachable, healthy etcd voting members and an existing
-Patroni namespace with the original database system identifier. It supports one
-missing database replica with missing local LB services, or a single inactive
-non-VIP-owning LB on an otherwise healthy database topology. There must be a
-running primary, a surviving streaming replica, and exactly one current VIP owner.
-Existing bootstrap ownership markers are required; foreign data or unsupported
-states fail closed. A pre-existing initialized but missing replica is deliberately
-not adopted or reinitialized in this revision.
-
-For the current lab, the previously verified etcd replacement workflow must have
-already completed successfully. See [etcd node replacement](etcd-node-replacement-lab.md).
-The completed product will dispatch that workflow automatically; this revision
-**does not** restore a lost etcd voter through `reconcile.yml`.
+The explicit policy below is a fragment, not a runnable inventory. Never initialize a reused or ambiguous data disk. The remaining operator approvals are incident-specific, not routine command-line flags.
 
 ### Inventory policy
 
@@ -113,121 +41,26 @@ all:
         postgres_data_disk_allow_initialize: true
 ```
 
-🛡️ This is a persistent, group-level policy for PostgreSQL nodes, not a
-per-replacement approval. Configure it once in the private inventory. No
-host-specific flag needs to be added when a machine is replaced. The default
-remains `false` when initialization has not been authorized. A host-specific
-`false` can deny initialization on a particular host.
 
-The operator must supply a dedicated disposable data disk on each new machine;
-use a verified stable device identifier in production. A lack of recognized
-signatures does not prove that a disk contains no valuable data. Auto discovery
-is intended for controlled labs, not arbitrary production disk selection.
+For a genuinely new, isolated cluster set `reconcile_lab_bootstrap_enabled: true` in the private all-group policy in addition to the recovery policy above. It does not authorize reinitialization when a receipt or role footprint is present. Four distinct database/API passwords (at least 20 characters) and an 8-character lab VRRP credential are required by the current bootstrap candidate. Plaintext is restricted to the isolated lab profile.
 
-| Observed storage | Action |
-| --- | --- |
-| Dedicated whole disk with no recognized signatures or children; policy enabled | Initialize through the guarded storage role |
-| Same disk; policy disabled | Stop before LVM or filesystem creation |
-| Exact managed PV/VG/LV and expected filesystem | Reuse without initialization permission |
-| Foreign signature, unexpected topology or conflicting mount | Stop; never wipe or force-format |
-| Existing or nonempty PostgreSQL data after mounting | Stop this bounded replica recovery path |
+For the read endpoint, declare `postgresql_read_endpoint_enabled: true`, a distinct `postgres_read_vip`, and a reviewed integer `postgresql_read_max_lag_bytes` in the private common configuration before the initial deployment. Enabling or changing the policy on an existing pinned cluster is intentionally blocked until a controlled endpoint transition is implemented. RO unavailability is preferable to routing to the writable primary.
 
-Only the missing replica enters the storage role in this revision. Healthy
-nodes are not sent through the storage initialization workflow. The role checks
-device ancestry, signatures, mountpoint and LVM identity, and the recovery path
-checks the mounted database directory again before installing PostgreSQL. The
-lab policy is not production approval. Keep the original VM fenced, and retain off-cluster backups
-of PostgreSQL and etcd. Do not run concurrent lifecycle operations. For a stable
-lab setup, keep inventory, Vault and connection settings constant across reruns.
+The current final endpoint verification uses `psql` from each declared LB host. The canonical path therefore ensures `postgresql-client-16` is installed on every LB; the approved APT repository must publish this package and its dependencies.
 
-### Run the single entry point
+For a future lost-voter incident, the replacement must be externally fenced from its predecessor and backups verified. The target's private inventory may carry the scoped attestations `reconcile_etcd_replacement_enabled`, `reconcile_old_node_fenced`, `reconcile_offcluster_backups_verified`. Do not treat these as permanent blanket approvals. The lost member ID is derived from live membership or the exact owned recovery marker. If no prior receipt exists for an already degraded cluster, automatic replacement is refused. Never delete a receipt to bypass this guard.
 
-From the repository root, using the existing private inventory and Vault:
+## Controller state and safety
+
+State lives under `~/.local/state/postgresql-platform/` on the authorized Linux controller, directory mode 0700 and files 0600. A controller-wide lease ties ownership to the original `ansible-playbook` PID, process start time and boot identity; state writes use atomic replace and fsync. A stale lease can be reclaimed only when the process identity no longer exists. The lease is local to one OS user/controller, not a distributed lock, and does not fence other writers or prevent legacy commands from being run. Production multi-controller ownership is still open.
+
+A fresh intent is persisted before packages or storage, then the DCS cluster ID and PG system ID are pinned before joining replicas. Existing repair pins IDs before changing services; bounded automatic DCS replacement records pending state before the shared membership transaction. A receipt is marked complete only after final DCS quorum/identity, PostgreSQL and endpoint checks. The receipt is supplemented by a per-step, content-hashed transaction journal. Topology drift is recorded by the canonical entry point and then intentionally blocked before managed-host mutation until the membership executor is implemented and qualified. Endpoint-policy drift remains blocked. An incomplete fresh bootstrap without both pinned IDs stops rather than automatically adopting or reinitializing. See [Transaction Journal](transaction-journal.md).
+
+## Verification
 
 ```bash
-flock -n /tmp/pg-ha-lifecycle.lock \
-  ansible-playbook -i ../hosts.yml \
-  -u operator -k -b -K --ask-vault-pass \
-  -e @../lab-vault.yml playbooks/reconcile.yml
+python -m unittest discover -s tests -v
+bash scripts/validate-local.sh
 ```
 
-The paths and login above are examples; configure SSH credentials or key access
-once for your environment. The controller lock is local to the controller: do not
-run this workflow from multiple controllers at the same time. No `--limit`,
-`--check`, fresh-cluster bootstrap, scale operation or role migration is supported
-in this version. Never override internal calculated facts with extra variables.
-
-```mermaid
-flowchart TD
-    E[Verify all existing etcd voters] --> P[Discover existing Patroni topology]
-    P --> Q{Known database identity and safe target?}
-    Q -->|No| X[Stop for investigation]
-    Q -->|Yes| H{Missing replica?}
-    H -->|Yes| S[Guarded storage role]
-    S --> A[Install Patroni and test authentication]
-    A --> B[Start and verify replacement replica]
-    H -->|No| L{Inactive managed endpoint?}
-    B --> L
-    L -->|Yes| R[Restore local HAProxy and Keepalived]
-    L -->|No| V[Validate live topology and exclusive VIP]
-    R --> V
-```
-
-The workflow checks the PostgreSQL system identity on the surviving hosts,
-validates authenticated SQL through the existing VIP, and starts Patroni only on
-an empty or recognized uninitialized replacement. Replication authentication is
-checked before starting the replica. Only the recovering LB is configured; no
-intentional restart or reconfiguration of surviving database nodes occurs.
-Existing roles are reused, not copied. It does not delete data, change DCS
-membership, rewrite HBA rules, or change VIP placement. If a partial base backup
-or partial LVM/filesystem creation leaves unrecognized data, it stops rather
-than attempting to erase it.
-
-## 🛡️ Approved scale-in and recovery policy
-
-The following rules are mandatory for future scale-in and full replacement
-implementations, and must be enforced before enabling those operations:
-
-- Reconcile a live inventory difference only after verifying identities, quorum,
-  replication, endpoint health, ownership and the authorization policy. Removing
-  a host from desired inventory is a decommission intent, not permission to erase
-  disks. Retain enough last-known inventory/state to contact or fence removed
-  hosts; desired inventory alone is insufficient to prove decommissioning.
-- If removing the primary, perform a safe planned switchover, verify its successor,
-  and remove the former primary only after the new topology is healthy.
-- Reconfigure etcd voters sequentially; validate quorum and identity at every step.
-  Use learner/catch-up/promotion when adding a voter. Do not bootstrap a new DCS
-  over an existing database or silently remove an unreachable voting member.
-- Adjust HBA, HAProxy backends, VIP role placement, replication slots and monitoring
-  deliberately. Remove or fence former active services before exposing overlapping
-  endpoints. Never automatically wipe a retired node's data.
-- Fail safely when a healthy successor, fencing evidence, known ownership or
-  required backup is missing. Production must have validated recoverable backups,
-  defined RPO/RTO, appropriate authorization and coordinated execution.
-
-If no valid data copy survives, or DCS quorum is lost, automatic recovery is not
-guaranteed. A tested backup or an explicit disaster-recovery decision may be
-required. The one-command interface must never silently create an empty cluster.
-
-## ✅ Acceptance and evidence
-
-Run offline tests and syntax validation first:
-
-```bash
-python -m unittest discover -s tests -q
-ansible-playbook -i ../hosts.yml playbooks/reconcile.yml --syntax-check
-```
-
-Then run the entry point with the prepared lab inventory. Accept the first run
-only if there are no failed/unreachable hosts, three healthy etcd voters, the
-original database system identifier on all database nodes, one running leader,
-two streaming replicas, one VIP owner and successful authenticated read-write
-endpoint routing (a non-mutating primary check). Rerun exactly the same command;
-accept idempotency only if every host has `changed=0` and the original identities
-remain unchanged. Check application availability continuously if claiming zero
-interruption; the built-in before/after checks alone do not establish that.
-
-The acceptance test is not a production certification. Offline unit tests do not
-prove Ansible runtime behavior, service recovery, or absence of downtime. Scale,
-TLS, role migration, fresh deployment and disaster recovery require their own
-end-to-end scenarios before the public entry point can be called feature-complete.
+The test suite includes offline transaction-journal state-machine coverage and a localhost Ansible fixture for the controller action plugin, automatically skipped if Ansible is absent. It is not a managed-cluster test. Qualify the canonical fresh -> healthy rerun -> full machine loss path first on disposable VMs, then scale/migration and recovery failure injection, RW/RO routing, application privileges, backup/PITR and production security. Do not run this candidate against the existing managed lab until the required integration gates and review are complete.
