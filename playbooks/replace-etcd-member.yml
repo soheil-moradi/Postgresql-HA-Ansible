@@ -127,11 +127,44 @@
           - (recovery_pg | selectattr('Role', 'equalto', 'Leader') | selectattr('State', 'equalto', 'running') | list | length) == 1
           - (recovery_pg | selectattr('State', 'equalto', 'streaming') | list | length) == (recovery_pg | length) - 1
           - (recovery_pg | map(attribute='Member') | list | sort) == (recovery_survivors | sort) or (recovery_plan.state == 'complete' and (recovery_pg | map(attribute='Member') | list | sort) == (groups['postgresql_nodes'] | sort))
+    - name: Read original database identity from the DCS before a reconcile-dispatched replacement
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ recovery_survivor_endpoints }}", get, "{{ hostvars['localhost'].reconcile_state_context.namespace }}{{ hostvars['localhost'].reconcile_state_context.scope }}/initialize", --print-value-only]
+      delegate_to: "{{ recovery_observer }}"
+      changed_when: false
+      register: recovery_pinned_dcs
+      when: replacement_expected_postgresql_system_id | default('') | length > 0
+    - name: Prove the live writable primary belongs to the pinned database cluster
+      ansible.builtin.command:
+        argv: [runuser, -u, postgres, --, psql, -X, -At, -v, ON_ERROR_STOP=1, -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system() WHERE NOT pg_is_in_recovery();']
+      delegate_to: "{{ (recovery_pg | selectattr('Role', 'equalto', 'Leader') | map(attribute='Member') | list)[0] }}"
+      changed_when: false
+      register: recovery_pinned_sql
+      when: replacement_expected_postgresql_system_id | default('') | length > 0
+    - name: Require pinned identity agreement before changing DCS membership
+      ansible.builtin.assert:
+        that:
+          - recovery_pinned_dcs.stdout | trim == replacement_expected_postgresql_system_id
+          - recovery_pinned_sql.stdout | trim == replacement_expected_postgresql_system_id
+      when: replacement_expected_postgresql_system_id | default('') | length > 0
     - name: Check that existing VIP accepts connections before recovery
       ansible.builtin.command:
         argv: [pg_isready, -h, "{{ postgres_cluster_vip }}", -p, "{{ haproxy_postgresql_port | default(5432) | string }}", -t, '5']
       delegate_to: "{{ recovery_observer }}"
       changed_when: false
+    - name: Prove existing authenticated VIP reaches the original writable database
+      ansible.builtin.command:
+        argv: [psql, -X, -w, -At, -v, ON_ERROR_STOP=1, -h, "{{ postgres_cluster_vip }}", -p, "{{ haproxy_postgresql_port | default(5432) | string }}", -U, "{{ patroni_superuser_username | default('postgres') }}", -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system() WHERE NOT pg_is_in_recovery();']
+      delegate_to: "{{ recovery_observer }}"
+      environment:
+        ETCDCTL_API: '3'
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGCONNECT_TIMEOUT: '5'
+      register: recovery_pinned_vip
+      changed_when: false
+      no_log: true
+      failed_when: recovery_pinned_vip.rc != 0 or recovery_pinned_vip.stdout | trim != replacement_expected_postgresql_system_id
+      when: replacement_expected_postgresql_system_id | default('') | length > 0
     - name: Report the validated plan and cluster ID
       ansible.builtin.debug:
         msg: "{{ recovery_plan }}"

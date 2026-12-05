@@ -1,0 +1,439 @@
+---
+# Internal phase of reconcile.yml, not an operator entry point. All mutation
+# plays are conditional on the controller's read-only pristine observation.
+- name: Observe fresh bootstrap eligibility before any managed-host changes
+  hosts: postgresql_nodes:etcd_nodes:load_balancer_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Observe raw role footprints only if fresh bootstrap is authorized
+      when: hostvars['localhost'].reconcile_fresh_probe | default(false) | bool
+      block:
+        - name: Inspect role configuration and data footprints without following links
+          ansible.builtin.stat:
+            path: "{{ item }}"
+            follow: false
+          loop:
+            - /etc/default/etcd
+            - /var/lib/etcd/member
+            - /var/lib/etcd/default/member
+            - /etc/patroni
+            - /etc/postgresql/16/main
+            - "{{ postgres_mount_point | default('/var/lib/postgresql') }}/16"
+            - /etc/postgresql-ha
+            - /etc/haproxy/haproxy.cfg
+            - /etc/keepalived/keepalived.conf
+          register: fresh_paths
+        - name: Inspect etcd data root even if the expected member path is absent
+          ansible.builtin.stat:
+            path: /var/lib/etcd
+            follow: false
+          register: fresh_etcd_root
+        - name: Inspect any existing etcd root contents
+          ansible.builtin.find:
+            paths: /var/lib/etcd
+            hidden: true
+            recurse: false
+            file_type: any
+          register: fresh_etcd_entries
+          when: fresh_etcd_root.stat.isdir | default(false)
+        - name: Observe stateful service units
+          ansible.builtin.command: "systemctl is-active {{ item }}"
+          loop: [etcd, patroni, postgresql, haproxy, keepalived]
+          changed_when: false
+          register: fresh_services
+          failed_when: fresh_services.rc not in [0, 3, 4]
+        - name: Observe cluster listeners
+          ansible.builtin.command:
+            argv: [ss, -H, -ltn, '( sport = :2379 or sport = :2380 or sport = :5432 or sport = :8008 )']
+          changed_when: false
+          register: fresh_listeners
+        - name: Observe VIP ownership on every core host
+          ansible.builtin.command:
+            argv: [ip, -o, -4, addr, show]
+          changed_when: false
+          register: fresh_addresses
+        - name: Classify local pristine state (not initialization permission)
+          ansible.builtin.set_fact:
+            fresh_local_pristine: >-
+              {{ (fresh_paths.results | selectattr('stat.exists') | list | length == 0)
+                 and (not fresh_etcd_root.stat.exists or (fresh_etcd_root.stat.isdir | default(false) and not (fresh_etcd_root.stat.islnk | default(false)) and (fresh_etcd_entries.matched | default(0) | int == 0) and (fresh_etcd_entries.skipped_paths | default({}) | length == 0)))
+                 and (fresh_services.results | selectattr('rc', 'equalto', 0) | list | length == 0)
+                 and (fresh_listeners.stdout | trim | length == 0)
+                 and ((fresh_addresses.stdout | regex_search('inet ' ~ (hostvars['localhost'].reconcile_state_context.vip | regex_escape) ~ '/')) is none)
+                 and (hostvars['localhost'].reconcile_state_context.read_vip is none or ((fresh_addresses.stdout | regex_search('inet ' ~ (hostvars['localhost'].reconcile_state_context.read_vip | regex_escape) ~ '/')) is none)) }}
+
+- name: Classify fresh versus existing cluster
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Select fresh path only when every declared role host is pristine
+      ansible.builtin.set_fact:
+        reconcile_fresh_selected: >-
+          {{ (reconcile_fresh_probe | default(false) | bool) and
+             ((reconcile_desired_roles.keys() | list | map('extract', hostvars, 'fresh_local_pristine') | select('equalto', true) | list | length) == (reconcile_desired_roles | length)) }}
+    - name: Stop an ambiguous interrupted bootstrap before any new cluster creation
+      ansible.builtin.assert:
+        that:
+          - reconcile_state_acquired.receipt is none or reconcile_state_acquired.receipt.state != 'bootstrapping'
+        fail_msg: A previous fresh intent has no pinned identities. Refusing automatic bootstrap or adoption; inspect the existing state.
+
+- name: Validate all pristine role hosts and disk policy before recording fresh intent
+  hosts: postgresql_nodes:etcd_nodes:load_balancer_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Check fresh platform and credential policy
+      when: hostvars['localhost'].reconcile_fresh_selected | bool
+      block:
+        - name: Gather supported OS facts
+          ansible.builtin.setup:
+            gather_subset: [min]
+        - name: Require supported lab policy on each core host
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.distribution == 'Ubuntu'
+              - ansible_facts.distribution_version == '24.04'
+              - reconcile_lab_bootstrap_enabled | default(false) | bool
+              - reconcile_lab_recovery_enabled | default(false) | bool
+              - not (etcd_tls_enabled | default(false) | bool)
+              - not (patroni_rest_tls_enabled | default(false) | bool)
+              - not (postgresql_tls_activation_enabled | default(false) | bool)
+              - not (postgresql_dr_enabled | default(false) | bool)
+              - not (patroni_synchronous_mode | default(false) | bool)
+              - postgresql_version | default(16) | int == 16
+              - postgresql_port | default(5432) | int == 5432
+              - etcd_client_port | default(2379) | int == 2379
+              - etcd_peer_port | default(2380) | int == 2380
+              - etcd_data_dir | default('/var/lib/etcd') == '/var/lib/etcd'
+              - postgres_cluster_name | default('pg-lab') == hostvars['localhost'].reconcile_state_context.scope
+              - patroni_namespace | default('/service/') == hostvars['localhost'].reconcile_state_context.namespace
+              - postgres_cluster_vip == hostvars['localhost'].reconcile_state_context.vip
+              - (postgresql_read_endpoint_enabled | default(false) | bool) == (hostvars['localhost'].reconcile_state_context.read_vip is not none)
+              - hostvars['localhost'].reconcile_state_context.read_vip is none or (postgres_read_vip == hostvars['localhost'].reconcile_state_context.read_vip and postgresql_read_max_lag_bytes | int == hostvars['localhost'].reconcile_state_context.read_lag_bytes)
+        - name: Require distinct nonplaceholder database and API credentials
+          ansible.builtin.assert:
+            that:
+              - vault_postgres_superuser_password | default('') | string | length >= 20
+              - vault_postgres_replication_password | default('') | string | length >= 20
+              - vault_postgres_rewind_password | default('') | string | length >= 20
+              - vault_patroni_rest_password | default('') | string | length >= 20
+              - ([vault_postgres_superuser_password, vault_postgres_replication_password, vault_postgres_rewind_password, vault_patroni_rest_password] | unique | length) == 4
+              - vault_keepalived_auth_password | default('') is match('^[A-Za-z0-9]{8}$')
+          no_log: true
+        - name: Refuse unsafe additional HBA rules before fresh bootstrap
+          ansible.builtin.assert:
+            that:
+              - postgresql_hba_additional_rules | default([]) | type_debug == 'list'
+              - postgresql_hba_additional_rules | default([]) | select('search', '\strust(\s|$)') | list | length == 0
+          when: inventory_hostname in groups['postgresql_nodes']
+        - name: Verify blank database storage without installing any packages
+          ansible.builtin.include_role:
+            name: storage
+            tasks_from: preflight-device
+          when: inventory_hostname in groups['postgresql_nodes']
+        - name: Refuse managed or ambiguous disks for a fresh cluster
+          ansible.builtin.assert:
+            that:
+              - storage_preflight_class == 'blank'
+          when: inventory_hostname in groups['postgresql_nodes']
+
+- name: Persist bootstrap intent before the first package or disk change
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Record fresh operation identity
+      lifecycle_state:
+        action: fresh_intent
+        context: "{{ reconcile_state_context }}"
+      when: reconcile_fresh_selected | bool
+
+- name: Initialize only authorized blank database disks
+  hosts: postgresql_nodes
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Prepare the verified fresh storage
+      when: hostvars['localhost'].reconcile_fresh_selected | bool
+      block:
+        - name: Install storage prerequisites on database hosts
+          ansible.builtin.apt:
+            name: [lvm2, xfsprogs, e2fsprogs, python3-apt]
+            state: present
+            update_cache: true
+            cache_valid_time: 3600
+            policy_rc_d: 101
+        - name: Initialize storage through the guarded role
+          ansible.builtin.include_role:
+            name: storage
+        - name: Inspect mounted data root for existing contents
+          ansible.builtin.find:
+            paths: "{{ postgres_mount_point | default('/var/lib/postgresql') }}"
+            hidden: true
+            recurse: false
+            file_type: any
+          register: fresh_mount_contents
+        - name: Refuse data on the new filesystem other than ext4 lost+found
+          ansible.builtin.assert:
+            that:
+              - fresh_mount_contents.skipped_paths | default({}) | length == 0
+              - fresh_mount_contents.files | map(attribute='path') | map('basename') | list | difference(['lost+found']) | length == 0
+
+- name: Bootstrap the declared DCS members in parallel
+  hosts: etcd_nodes
+  strategy: linear
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Initialize only pristine etcd voters
+      when: hostvars['localhost'].reconcile_fresh_selected | bool
+      block:
+        - name: Refresh APT package metadata on DCS hosts
+          ansible.builtin.apt:
+            update_cache: true
+            cache_valid_time: 3600
+        - name: Configure matching initial etcd membership
+          ansible.builtin.include_role:
+            name: etcd
+          vars:
+            etcd_initial_cluster_state: new
+            etcd_cluster_token: "{{ 'lab-' ~ ((groups['etcd_nodes'] | sort | map('extract', hostvars, 'ansible_host') | join(',')) | hash('sha256'))[:20] }}"
+
+- name: Prove DCS quorum and an empty Patroni namespace
+  hosts: "{{ groups['etcd_nodes'][0] }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Verify fresh DCS before any PostgreSQL bootstrap
+      when: hostvars['localhost'].reconcile_fresh_selected | bool
+      block:
+        - name: Verify exact declared etcd members and statuses
+          ansible.builtin.include_role:
+            name: etcd
+            tasks_from: verify
+        - name: Require a single cluster ID and all voting members
+          ansible.builtin.assert:
+            that:
+              - etcd_members | selectattr('isLearner', 'defined') | selectattr('isLearner') | list | length == 0
+              - etcd_statuses | map(attribute='Status.header.cluster_id') | unique | length == 1
+              - etcd_statuses | map(attribute='Status.header.member_id') | list | sort == etcd_members | map(attribute='ID') | list | sort
+        - name: Prove every endpoint can commit a request
+          ansible.builtin.command:
+            argv: [etcdctl, "--endpoints=http://{{ groups['etcd_nodes'] | map('extract', hostvars, 'ansible_host') | join(':2379,http://') }}:2379", endpoint, health]
+          environment:
+            ETCDCTL_API: '3'
+          changed_when: false
+        - name: Inspect the intended DCS namespace
+          ansible.builtin.command:
+            argv: [etcdctl, --endpoints=http://127.0.0.1:2379, get, "{{ hostvars['localhost'].reconcile_state_context.namespace }}{{ hostvars['localhost'].reconcile_state_context.scope }}/", --prefix, --keys-only]
+          environment:
+            ETCDCTL_API: '3'
+          register: fresh_namespace
+          changed_when: false
+        - name: Refuse bootstrap over any existing DCS data
+          ansible.builtin.assert:
+            that:
+              - fresh_namespace.stdout | trim | length == 0
+
+- name: Prepare all fresh PostgreSQL hosts without starting Patroni
+  hosts: postgresql_nodes
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Prepare only the pristine PostgreSQL role
+      when: hostvars['localhost'].reconcile_fresh_selected | bool
+      block:
+        - name: Create Patroni ownership marker directory
+          ansible.builtin.file:
+            path: /etc/patroni
+            state: directory
+            owner: root
+            group: root
+            mode: '0750'
+        - name: Persist host identity before PostgreSQL role installation
+          ansible.builtin.copy:
+            dest: /etc/patroni/.lab-bootstrap-owner
+            content: "{{ hostvars['localhost'].reconcile_state_context.scope }}|{{ inventory_hostname }}|{{ ansible_host }}|16"
+            owner: root
+            group: root
+            mode: '0600'
+        - name: Install and configure Patroni without starting
+          ansible.builtin.include_role:
+            name: patroni
+          vars:
+            patroni_initial_hba_rules: "{{ ['local all all peer', 'host all all 127.0.0.1/32 scram-sha-256'] + (hostvars['localhost'].reconcile_desired_roles | reconcile_membership_hba_rules(patroni_replication_username, patroni_rewind_username)) + postgresql_hba_additional_rules }}"
+
+- name: Start exactly one initial database primary
+  hosts: "{{ groups['postgresql_nodes'][0] }}"
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Bootstrap primary and prove data identity
+      when: hostvars['localhost'].reconcile_fresh_selected | bool
+      block:
+        - name: Start first Patroni member only
+          ansible.builtin.systemd_service:
+            name: patroni
+            state: started
+            enabled: true
+        - name: Wait for the actual primary
+          ansible.builtin.uri:
+            url: "http://{{ ansible_host }}:{{ patroni_rest_port | default(8008) }}/primary"
+            status_code: 200
+            timeout: 5
+          register: fresh_primary
+          retries: 60
+          delay: 5
+          until: fresh_primary.status | default(0) == 200
+        - name: Read SQL identity from the newly created primary
+          ansible.builtin.command:
+            argv: [runuser, -u, postgres, --, psql, -X, -At, -v, ON_ERROR_STOP=1, -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system() WHERE NOT pg_is_in_recovery();']
+          changed_when: false
+          register: fresh_primary_id
+        - name: Read active DCS HBA through authenticated Patroni REST
+          ansible.builtin.uri:
+            url: "http://{{ ansible_host }}:{{ patroni_rest_port | default(8008) }}/config"
+            url_username: "{{ patroni_rest_username | default('patroni_api') }}"
+            url_password: "{{ vault_patroni_rest_password }}"
+            force_basic_auth: true
+            status_code: 200
+            return_content: true
+            timeout: 5
+          register: fresh_live_config
+          no_log: true
+        - name: Require an exact managed HBA preimage for later membership work
+          ansible.builtin.assert:
+            that:
+              - fresh_live_config.json.postgresql.pg_hba == (['local all all peer', 'host all all 127.0.0.1/32 scram-sha-256'] + (hostvars['localhost'].reconcile_desired_roles | reconcile_membership_hba_rules(patroni_replication_username | default('replicator'), patroni_rewind_username | default('rewind_user'))) + (postgresql_hba_additional_rules | default([])))
+          no_log: true
+        - name: Read the corresponding initialize key from DCS
+          ansible.builtin.command:
+            argv: [etcdctl, --endpoints=http://127.0.0.1:2379, get, "{{ hostvars['localhost'].reconcile_state_context.namespace }}{{ hostvars['localhost'].reconcile_state_context.scope }}/initialize", --print-value-only]
+          delegate_to: "{{ groups['etcd_nodes'][0] }}"
+          connection: ssh
+          environment:
+            ETCDCTL_API: '3'
+          changed_when: false
+          register: fresh_dcs_id
+        - name: Require the original DCS and SQL identities to agree
+          ansible.builtin.assert:
+            that:
+              - fresh_dcs_id.stdout | trim is match('^[0-9]+$')
+              - fresh_primary_id.stdout | trim == fresh_dcs_id.stdout | trim
+
+- name: Pin fresh identities before starting any replica
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Persist fresh database and DCS identities
+      lifecycle_state:
+        action: pin
+        context: "{{ reconcile_state_context }}"
+        bootstrap_proven: true
+        identity:
+          etcd_cluster_id: "{{ (hostvars[groups['etcd_nodes'][0]].etcd_members_raw.stdout | from_json).header.cluster_id | reconcile_cluster_hex_id }}"
+          postgresql_system_id: "{{ hostvars[groups['postgresql_nodes'][0]].fresh_primary_id.stdout | trim }}"
+      when: reconcile_fresh_selected | bool
+
+- name: Join and validate the other database replicas sequentially
+  hosts: "{{ groups['postgresql_nodes'][1:] | join(':') }}"
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Start fresh replica candidates
+      when: hostvars['localhost'].reconcile_fresh_selected | bool
+      block:
+        - name: Start one replica without reconfiguring the primary
+          ansible.builtin.systemd_service:
+            name: patroni
+            state: started
+            enabled: true
+        - name: Wait until the new member is an eligible streaming replica
+          ansible.builtin.uri:
+            url: "http://{{ ansible_host }}:{{ patroni_rest_port | default(8008) }}/replica"
+            status_code: 200
+            timeout: 5
+          register: fresh_replica
+          retries: 120
+          delay: 5
+          until: fresh_replica.status | default(0) == 200
+        - name: Query identity on the new streaming replica
+          ansible.builtin.command:
+            argv: [runuser, -u, postgres, --, psql, -X, -At, -v, ON_ERROR_STOP=1, -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system() WHERE pg_is_in_recovery();']
+          changed_when: false
+          register: fresh_replica_id
+        - name: Prove the replica is part of the original cluster
+          ansible.builtin.assert:
+            that:
+              - fresh_replica_id.stdout | trim == hostvars[groups['postgresql_nodes'][0]].fresh_primary_id.stdout | trim
+
+- name: Prepare and activate only the declared load balancers after database validation
+  hosts: load_balancer_nodes
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Activate fresh load balancers only with authenticated backend access
+      when: hostvars['localhost'].reconcile_fresh_selected | bool
+      block:
+        - name: Gather the endpoint network facts
+          ansible.builtin.setup:
+            gather_subset: [network]
+        - name: Install PostgreSQL client on declared LB hosts
+          ansible.builtin.apt:
+            name: postgresql-client-16
+            state: present
+            update_cache: true
+            cache_valid_time: 3600
+            policy_rc_d: 101
+        - name: Validate direct SQL access before activating any VIP
+          ansible.builtin.command:
+            argv: [psql, -X, -w, -At, -v, ON_ERROR_STOP=1, -h, "{{ hostvars[groups['postgresql_nodes'][0]].ansible_host }}", -p, '5432', -U, "{{ patroni_superuser_username | default('postgres') }}", -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system() WHERE NOT pg_is_in_recovery();']
+          environment:
+            PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+            PGCONNECT_TIMEOUT: '5'
+          register: fresh_lb_sql
+          changed_when: false
+          no_log: true
+          failed_when: fresh_lb_sql.rc != 0 or fresh_lb_sql.stdout | trim != hostvars[groups['postgresql_nodes'][0]].fresh_primary_id.stdout | trim
+        - name: Create LB ownership directory
+          ansible.builtin.file:
+            path: /etc/postgresql-ha
+            state: directory
+            owner: root
+            group: root
+            mode: '0755'
+        - name: Record LB ownership before configuring endpoints
+          ansible.builtin.copy:
+            dest: /etc/postgresql-ha/lb-managed-v1
+            content: "lb-managed-v1\n"
+            owner: root
+            group: root
+            mode: '0644'
+        - name: Configure HAProxy for verified PostgreSQL members
+          ansible.builtin.include_role:
+            name: haproxy
+        - name: Activate verified endpoint configuration
+          ansible.builtin.include_role:
+            name: keepalived

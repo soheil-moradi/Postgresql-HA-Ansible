@@ -106,7 +106,46 @@ def verify_replacement_endpoint(statuses, plan, endpoint, voter=False):
     return True
 
 
+def dispatch_replacement(membership, statuses, hosts, target, marker, expected_cluster):
+    """Derive the lost ID from membership or an already-owned recovery marker."""
+    cluster = _hex_id(membership['header']['cluster_id'])
+    _require(cluster == expected_cluster, 'Live DCS differs from pinned cluster identity')
+    peer = f'http://{IPv4Address(hosts[target])}:2380'
+    if marker is not None:
+        _require(isinstance(marker, dict) and set(marker) == {'cluster_id', 'old_id', 'node', 'peer_url'}
+                 and marker['cluster_id'] == cluster and marker['node'] == target and marker['peer_url'] == peer,
+                 'Replacement marker belongs to another operation')
+        old = marker['old_id']
+    else:
+        matches = [m for m in membership['members'] if m.get('peerURLs') == [peer]]
+        _require(len(matches) == 1 and matches[0].get('name') == target and not matches[0].get('isLearner', False),
+                 'Lost member identity unavailable; refusing to infer an interrupted operation')
+        old = _hex_id(matches[0]['ID'])
+    plan = replacement_state(membership, statuses, hosts, target, old)
+    _require(marker is not None or plan['state'] == 'replace', 'Unowned interrupted membership state')
+    return plan
+
+
+def classify_local_voter(active, result, address):
+    """Classify one local endpoint without treating an active error as loss."""
+    if active not in (0, 3, 4):
+        raise ValueError('Unknown etcd service state')
+    if active != 0:
+        return 'inactive'
+    _require(isinstance(result, list) and len(result) == 1, 'Active etcd has no valid local status')
+    row = result[0]
+    _require(row.get('Endpoint') == 'http://127.0.0.1:2379' and not row.get('Error'), 'Unexpected local etcd endpoint')
+    status = row['Status']
+    _require(not status.get('errors'), 'Active etcd endpoint has errors')
+    _hex_id(status['header']['cluster_id'])
+    _hex_id(status['header']['member_id'])
+    _require(status.get('leader', 0) > 0, 'Active etcd lacks an elected leader')
+    return 'learner' if status.get('isLearner', False) else 'voter'
+
+
 class FilterModule:
     def filters(self):
         return {'etcd_replacement_state': replacement_state,
+                'etcd_dispatch_replacement': dispatch_replacement,
+                'etcd_classify_local_voter': classify_local_voter,
                 'etcd_verify_replacement_endpoint': verify_replacement_endpoint}

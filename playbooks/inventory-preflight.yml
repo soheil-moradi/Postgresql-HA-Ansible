@@ -21,12 +21,11 @@
       ansible.builtin.assert:
         that:
           - pg_nodes | length >= 3
-          - etcd_nodes | length >= 3
-          - etcd_nodes | length % 2 == 1
+          - etcd_nodes | length in [3, 5]
           - lb_nodes | length >= 1
         fail_msg: >-
           Initial HA deployment needs at least three PostgreSQL hosts,
-          an odd etcd quorum of at least three members, and at least one
+          three or five etcd voters, and at least one
           load-balancer host. These counts are independent of total VMs.
 
     - name: Require a management address on every inventory host

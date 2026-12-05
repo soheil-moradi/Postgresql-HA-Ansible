@@ -1,0 +1,192 @@
+---
+# Internal discovery/dispatch; automatic mutation is qualified only for the
+# original three-colocated-voter workflow and a previously pinned identity.
+- name: Observe etcd role state without changing packages or services
+  hosts: etcd_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require supported independent DCS role configuration
+      ansible.builtin.assert:
+        that:
+          - not (etcd_tls_enabled | default(false) | bool)
+          - etcd_client_port | default(2379) | int == 2379
+          - etcd_peer_port | default(2380) | int == 2380
+          - etcd_data_dir | default('/var/lib/etcd') == '/var/lib/etcd'
+    - name: Observe local etcd service
+      ansible.builtin.command: systemctl is-active etcd
+      register: reconcile_etcd_service
+      changed_when: false
+      failed_when: reconcile_etcd_service.rc not in [0, 3, 4]
+    - name: Query active local endpoint identity
+      ansible.builtin.command:
+        argv: [etcdctl, --endpoints=http://127.0.0.1:2379, '--command-timeout=5s', endpoint, status, '-w', json]
+      environment:
+        ETCDCTL_API: '3'
+      register: reconcile_etcd_local
+      changed_when: false
+      when: reconcile_etcd_service.rc == 0
+    - name: Classify local service as voter, learner or inactive
+      ansible.builtin.set_fact:
+        reconcile_etcd_class: "{{ reconcile_etcd_service.rc | etcd_classify_local_voter((reconcile_etcd_local.stdout | from_json) if reconcile_etcd_service.rc == 0 else [], ansible_host) }}"
+    - name: Inspect existing replacement marker without following links
+      ansible.builtin.stat:
+        path: /etc/postgresql-ha/etcd-replacement-v1.json
+        follow: false
+      register: reconcile_etcd_marker_stat
+      when: reconcile_etcd_class != 'voter'
+    - name: Require exact private marker ownership before reading it
+      ansible.builtin.assert:
+        that:
+          - not reconcile_etcd_marker_stat.stat.exists or (reconcile_etcd_marker_stat.stat.isreg | default(false) and reconcile_etcd_marker_stat.stat.uid == 0 and reconcile_etcd_marker_stat.stat.mode == '0600' and not (reconcile_etcd_marker_stat.stat.islnk | default(false)))
+      when: reconcile_etcd_class != 'voter'
+    - name: Read prior replacement operation identity if present
+      ansible.builtin.slurp:
+        src: /etc/postgresql-ha/etcd-replacement-v1.json
+      register: reconcile_etcd_marker_contents
+      when: reconcile_etcd_class != 'voter' and reconcile_etcd_marker_stat.stat.exists
+    - name: Inspect raw target paths before selecting any automatic recovery
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: false
+      loop: [/etc/default/etcd, /var/lib/etcd/member, /var/lib/etcd/default/member]
+      register: reconcile_etcd_target_paths
+      when: reconcile_etcd_class != 'voter'
+    - name: Reject stopped existing or unknown etcd state without a recovery marker
+      ansible.builtin.assert:
+        that:
+          - not reconcile_etcd_target_paths.results[2].stat.exists
+          - reconcile_etcd_marker_stat.stat.exists or (reconcile_etcd_class == 'inactive' and (reconcile_etcd_target_paths.results | selectattr('stat.exists') | list | length == 0))
+      when: reconcile_etcd_class != 'voter'
+
+- name: Select at most one bounded etcd replacement operation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  tasks:
+    - name: Initialize voter and target lists
+      ansible.builtin.set_fact:
+        reconcile_etcd_voters: []
+        reconcile_etcd_targets: []
+        reconcile_etcd_target: localhost
+    - name: Collect locally verified voting services
+      ansible.builtin.set_fact:
+        reconcile_etcd_voters: "{{ reconcile_etcd_voters + [item] }}"
+      loop: "{{ groups['etcd_nodes'] | sort }}"
+      when: hostvars[item].reconcile_etcd_class == 'voter'
+    - name: Collect inactive or learner target slots
+      ansible.builtin.set_fact:
+        reconcile_etcd_targets: "{{ reconcile_etcd_targets + [item] }}"
+      loop: "{{ groups['etcd_nodes'] | sort }}"
+      when: hostvars[item].reconcile_etcd_class != 'voter'
+    - name: Refuse unsupported degraded DCS topologies and unknown original identity
+      ansible.builtin.assert:
+        that:
+          - reconcile_etcd_targets | length == 1
+          - reconcile_etcd_voters | length == 2
+          - groups['etcd_nodes'] | sort == groups['postgresql_nodes'] | sort
+          - groups['etcd_nodes'] | sort == groups['load_balancer_nodes'] | sort
+          - reconcile_state_acquired.receipt is not none
+          - reconcile_state_acquired.receipt.state in ['complete', 'pending']
+        fail_msg: Automatic lost-voter recovery requires two surviving voters, an unchanged original three-node colocated topology and pinned identities. Other degraded topologies stop safely.
+      when: reconcile_etcd_targets | length > 0
+    - name: Select the known target and surviving endpoint list
+      ansible.builtin.set_fact:
+        reconcile_etcd_target: "{{ reconcile_etcd_targets[0] }}"
+        reconcile_etcd_survivor_urls: "http://{{ reconcile_etcd_voters | map('extract', hostvars, 'ansible_host') | join(':2379,http://') }}:2379"
+      when: reconcile_etcd_targets | length == 1
+    - name: Require scoped incident fencing and verified backups before membership mutation
+      ansible.builtin.assert:
+        that:
+          - hostvars[reconcile_etcd_target].reconcile_etcd_replacement_enabled | default(false) | bool
+          - hostvars[reconcile_etcd_target].reconcile_old_node_fenced | default(false) | bool
+          - hostvars[reconcile_etcd_target].reconcile_offcluster_backups_verified | default(false) | bool
+        fail_msg: Declare the verified fencing and backup approval in private inventory for this specific replacement, not a permanent cluster-wide approval.
+      when: reconcile_etcd_target != 'localhost'
+    - name: Prove both survivors can commit requests before deriving the lost ID
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ reconcile_etcd_survivor_urls }}", '--command-timeout=5s', endpoint, health]
+      delegate_to: "{{ reconcile_etcd_voters[0] }}"
+      connection: ssh
+      become: true
+      environment:
+        ETCDCTL_API: '3'
+      changed_when: false
+      when: reconcile_etcd_target != 'localhost'
+    - name: Read exact membership from the surviving cluster
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ reconcile_etcd_survivor_urls }}", '--command-timeout=5s', member, list, '-w', json]
+      delegate_to: "{{ reconcile_etcd_voters[0] }}"
+      connection: ssh
+      become: true
+      environment:
+        ETCDCTL_API: '3'
+      changed_when: false
+      register: reconcile_dispatch_members
+      when: reconcile_etcd_target != 'localhost'
+    - name: Read the two surviving endpoint statuses
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ reconcile_etcd_survivor_urls }}", '--command-timeout=5s', endpoint, status, '-w', json]
+      delegate_to: "{{ reconcile_etcd_voters[0] }}"
+      connection: ssh
+      become: true
+      environment:
+        ETCDCTL_API: '3'
+      changed_when: false
+      register: reconcile_dispatch_status
+      when: reconcile_etcd_target != 'localhost'
+    - name: Build exact DCS address map
+      ansible.builtin.set_fact:
+        reconcile_etcd_ips: "{{ dict(groups['etcd_nodes'] | zip(groups['etcd_nodes'] | map('extract', hostvars, 'ansible_host'))) }}"
+      when: reconcile_etcd_target != 'localhost'
+    - name: Derive the original member ID without operator-supplied IDs
+      ansible.builtin.set_fact:
+        reconcile_etcd_dispatch: >-
+          {{ (reconcile_dispatch_members.stdout | from_json) | etcd_dispatch_replacement(
+               reconcile_dispatch_status.stdout | from_json, reconcile_etcd_ips, reconcile_etcd_target,
+               (hostvars[reconcile_etcd_target].reconcile_etcd_marker_contents.content | b64decode | from_json)
+               if hostvars[reconcile_etcd_target].reconcile_etcd_marker_stat.stat.exists else none,
+               reconcile_state_acquired.receipt.identity.etcd_cluster_id) }}
+      when: reconcile_etcd_target != 'localhost'
+
+- name: Preflight replacement storage before any DCS membership mutation
+  hosts: postgresql_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Inspect disk before dispatching the lost voter transaction
+      ansible.builtin.include_role:
+        name: storage
+        tasks_from: preflight-device
+      when: inventory_hostname == hostvars['localhost'].reconcile_etcd_target
+
+- name: Record pinned identity and pending intent before DCS replacement
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Persist pending repair before membership changes
+      lifecycle_state:
+        action: begin_repair
+        context: "{{ reconcile_state_context }}"
+        identity: "{{ reconcile_state_acquired.receipt.identity }}"
+      when: reconcile_etcd_target != 'localhost'
+
+# Same bounded transaction used by the standalone historical entry point.
+- ansible.builtin.import_playbook: replace-etcd-member.yml
+  vars:
+    replacement_node: "{{ hostvars['localhost'].reconcile_etcd_target | default('localhost') }}"
+    replacement_old_member_id: "{{ hostvars['localhost'].reconcile_etcd_dispatch.old_id | default('') }}"
+    replacement_cluster_id: "{{ hostvars['localhost'].reconcile_etcd_dispatch.cluster_id | default('') }}"
+    replacement_expected_postgresql_system_id: "{{ hostvars['localhost'].reconcile_state_acquired.receipt.identity.postgresql_system_id | default('') }}"
+    replacement_apply: true
+    replacement_approved: true
+    replacement_old_vm_fenced: "{{ hostvars[hostvars['localhost'].reconcile_etcd_target].reconcile_old_node_fenced | default(false) }}"
+    replacement_offcluster_backups_verified: "{{ hostvars[hostvars['localhost'].reconcile_etcd_target].reconcile_offcluster_backups_verified | default(false) }}"
+  when: hostvars['localhost'].reconcile_etcd_target | default('localhost') != 'localhost'
