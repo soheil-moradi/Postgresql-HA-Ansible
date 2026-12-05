@@ -134,6 +134,8 @@
 - name: Recheck DCS initialize identity immediately before starting Patroni
   ansible.builtin.command:
     argv: [etcdctl, --endpoints=http://127.0.0.1:2379, get, "{{ patroni_namespace | default('/service/') }}{{ reconcile_scope }}/initialize", --print-value-only]
+  delegate_to: "{{ groups['etcd_nodes'][0] }}"
+  connection: ssh
   environment:
     ETCDCTL_API: '3'
   register: reconcile_before_start_id

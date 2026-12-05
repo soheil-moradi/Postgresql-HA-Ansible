@@ -38,6 +38,9 @@ vrrp_instance VI_POSTGRESQL {
 
     virtual_ipaddress {
         {{ postgres_cluster_vip }}/{{ postgres_cluster_vip_prefix }} dev {{ keepalived_interface }}
+{% if postgresql_read_endpoint_enabled | default(false) | bool %}
+        {{ postgres_read_vip }}/{{ postgres_cluster_vip_prefix }} dev {{ keepalived_interface }}
+{% endif %}
     }
 
     track_script {

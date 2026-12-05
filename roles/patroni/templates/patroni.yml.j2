@@ -36,7 +36,11 @@ etcd3:
 
 bootstrap:
   dcs:
+{% if patroni_initial_hba_rules is defined %}
+{{ dict(patroni_dynamic_configuration, postgresql=dict(patroni_dynamic_configuration.postgresql, pg_hba=patroni_initial_hba_rules)) | to_nice_yaml(indent=2, sort_keys=False) | indent(4, true) }}
+{% else %}
 {{ patroni_dynamic_configuration | to_nice_yaml(indent=2, sort_keys=False) | indent(4, true) }}
+{% endif %}
   initdb:
     # SECURITY:
     # PostgreSQL initdb defaults to trust authentication when auth methods are
@@ -48,11 +52,17 @@ bootstrap:
     - locale: C.UTF-8
     - data-checksums
   pg_hba:
+{% if patroni_initial_hba_rules is defined %}
+{{ patroni_initial_hba_rules | to_nice_yaml(indent=2, sort_keys=False) | indent(4, true) }}
+{% else %}
     - local all all peer
     - host all all 127.0.0.1/32 scram-sha-256
 {% for host in pg_hosts %}
     - host replication {{ patroni_replication_username }} {{ hostvars[host].ansible_host }}/32 scram-sha-256
     - host all {{ patroni_rewind_username }} {{ hostvars[host].ansible_host }}/32 scram-sha-256
+    - host all all {{ hostvars[host].ansible_host }}/32 scram-sha-256
+{% endfor %}
+{% for host in groups.get('load_balancer_nodes', []) if host not in pg_hosts %}
     - host all all {{ hostvars[host].ansible_host }}/32 scram-sha-256
 {% endfor %}
 {% for rule in postgresql_hba_additional_rules %}
@@ -61,6 +71,7 @@ bootstrap:
     # host reporting reporting_user 10.50.10.0/24 scram-sha-256
     - {{ rule | to_json }}
 {% endfor %}
+{% endif %}
 
 postgresql:
   listen: {{ ansible_host }}:{{ postgresql_port }}

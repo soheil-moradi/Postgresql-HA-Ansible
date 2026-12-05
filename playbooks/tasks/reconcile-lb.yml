@@ -4,6 +4,7 @@
     url: "http://{{ ansible_host }}:{{ patroni_rest_port | default(8008) }}/health"
     status_code: 200
     timeout: 5
+  when: inventory_hostname in groups['postgresql_nodes']
 
 - name: Require LB placement to remain unchanged and nonpreemptive
   ansible.builtin.assert:
@@ -11,6 +12,24 @@
       - inventory_hostname in groups['load_balancer_nodes']
       - keepalived_nopreempt | default(true) | bool
       - hostvars['localhost'].reconcile_vip_owners[0] != inventory_hostname
+
+- name: Install client on the recovering LB before exposing an endpoint
+  ansible.builtin.apt:
+    name: postgresql-client-16
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    policy_rc_d: 101
+- name: Prove authenticated access to the observed primary before configuring LB
+  ansible.builtin.command:
+    argv: [psql, -X, -w, -At, -v, ON_ERROR_STOP=1, -h, "{{ hostvars[hostvars['localhost'].reconcile_plan.leader].ansible_host }}", -p, '5432', -U, "{{ patroni_superuser_username | default('postgres') }}", -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system() WHERE NOT pg_is_in_recovery();']
+  environment:
+    PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+    PGCONNECT_TIMEOUT: '5'
+  register: reconcile_lb_primary_sql
+  changed_when: false
+  no_log: true
+  failed_when: reconcile_lb_primary_sql.rc != 0 or reconcile_lb_primary_sql.stdout | trim != hostvars[groups['etcd_nodes'][0]].reconcile_initialize.stdout | trim
 
 - name: Gather interface facts only for the recovering LB
   ansible.builtin.setup:
