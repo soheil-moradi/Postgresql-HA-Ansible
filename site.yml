@@ -1,5 +1,3 @@
 ---
-- import_playbook: playbooks/preflight.yml
-- import_playbook: playbooks/deploy.yml
-- import_playbook: playbooks/apply-postgresql-config.yml
-- import_playbook: playbooks/validate.yml
+# Compatibility alias only; reconcile is the canonical lifecycle entry point.
+- ansible.builtin.import_playbook: playbooks/reconcile.yml

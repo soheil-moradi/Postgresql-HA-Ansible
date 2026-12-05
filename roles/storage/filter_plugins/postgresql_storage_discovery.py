@@ -96,6 +96,29 @@ def select_auto_disk(lsblk):
     return candidate["path"]
 
 
+def validate_selected_disk(lsblk, path):
+    """Check explicit AND auto selection against every physical root ancestor."""
+    if not isinstance(lsblk, dict) or not isinstance(lsblk.get('blockdevices'), list):
+        raise StorageDiscoveryError('Missing block device topology')
+    disks = [d for d in lsblk['blockdevices'] if isinstance(d, dict) and d.get('type') == 'disk']
+    roots = [d for d in disks if _contains_root(d)]
+    if not roots:
+        raise StorageDiscoveryError('Cannot identify root filesystem disk; refusing storage changes')
+    matches = [d for d in disks if d.get('path') == path]
+    if len(matches) != 1 or matches[0] in roots:
+        raise StorageDiscoveryError('Selected device is not a unique non-root physical disk')
+    disk = matches[0]
+    if _mountpoints(disk):
+        raise StorageDiscoveryError('Selected physical disk is mounted')
+    children = disk.get('children') or []
+    if disk.get('fstype') in (None, '') and not children:
+        return 'blank'
+    if disk.get('fstype') == 'LVM2_member' and len(children) == 1 and children[0].get('type') == 'lvm':
+        return 'lvm_candidate'
+    raise StorageDiscoveryError('Selected disk has foreign or incomplete storage')
+
+
 class FilterModule:
     def filters(self):
-        return {"postgres_storage_select_auto_disk": select_auto_disk}
+        return {"postgres_storage_select_auto_disk": select_auto_disk,
+                "postgres_storage_validate_selected_disk": validate_selected_disk}
