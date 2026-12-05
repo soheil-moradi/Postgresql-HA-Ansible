@@ -103,6 +103,17 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIn('reconcile_mounted_entries.matched | int == 0', tasks[empty]['ansible.builtin.assert']['that'])
         self.assertIn('reconcile_mounted_entries.skipped_paths | default({}) | length == 0', tasks[empty]['ansible.builtin.assert']['that'])
 
+    def test_sql_client_is_installed_on_every_lb_before_final_sql_checks(self):
+        plays = yaml.safe_load((ROOT / 'playbooks/reconcile.yml').read_text())
+        install = next(p for p in plays if p.get('name') == 'Ensure the SQL verification client is present on every declared load balancer')
+        verify = next(p for p in plays if p.get('name') == 'Verify final endpoint state on every declared load balancer')
+        self.assertEqual(install['hosts'], 'load_balancer_nodes')
+        self.assertLess(plays.index(install), plays.index(verify))
+        task = install['tasks'][0]['ansible.builtin.apt']
+        self.assertEqual(task['name'], 'postgresql-client-16')
+        self.assertEqual(task['state'], 'present')
+        self.assertTrue(task['update_cache'])
+
     def test_documented_policy_is_group_level(self):
         doc = (ROOT / 'docs/lifecycle-reconciliation.md').read_text()
         fragment = doc.split('### Inventory policy', 1)[1].split('```yaml', 1)[1].split('```', 1)[0]

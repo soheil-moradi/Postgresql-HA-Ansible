@@ -32,9 +32,12 @@ def environment():
 
 def variables(env):
     cfg = yaml.safe_load((ROOT/'inventory/production/group_vars/all/main.yml').read_text())
-    nodes = yaml.safe_load((ROOT/'inventory/production/hosts.yml').read_text())['all']['children']['postgresql_cluster']['hosts']
-    cfg.update(nodes['pg-node-01'])
-    cfg.update(inventory_hostname='pg-node-01', groups={'postgresql_cluster':list(nodes)}, etcd_cluster_hosts=list(nodes), hostvars=nodes,
+    inventory = yaml.safe_load((ROOT/'inventory/production/hosts.yml').read_text())['all']['children']
+    nodes = inventory['postgresql_cluster']['children']['postgresql_nodes']['hosts']
+    etcd_nodes = inventory['etcd_nodes']['hosts']
+    lb_nodes = inventory['load_balancer_nodes']['hosts']
+    cfg.update(nodes['pg-node-01'], keepalived_priority=lb_nodes['pg-node-01']['keepalived_priority'])
+    cfg.update(inventory_hostname='pg-node-01', groups={'postgresql_cluster':list(nodes), 'postgresql_nodes':list(nodes), 'etcd_nodes':list(etcd_nodes), 'load_balancer_nodes':list(lb_nodes)}, etcd_cluster_hosts=list(etcd_nodes), hostvars={**nodes, **{k: dict(v, ansible_host=nodes[k]['ansible_host']) for k,v in etcd_nodes.items()}},
                ansible_facts={'default_ipv4':{'interface':'eth0'}}, vault_ansible_become_password='dummy',
                vault_postgres_superuser_password='dummy',vault_postgres_replication_password='dummy',
                vault_postgres_rewind_password='dummy',vault_patroni_rest_password='dummy',
