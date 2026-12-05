@@ -1,0 +1,245 @@
+---
+# A separate, explicitly authorized cleanup after the RW VIP cutover is
+# independently verified. This NEVER removes PostgreSQL, Patroni or etcd.
+- ansible.builtin.import_playbook: inventory-preflight.yml
+
+- name: Gate old-LB cleanup and verify the new VIP still serves SQL
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    old_lbs: "{{ groups.get('previous_load_balancer_nodes', []) }}"
+    new_lbs: "{{ groups.get('load_balancer_nodes', []) }}"
+    vip_search: "{{ 'inet ' ~ (postgres_cluster_vip | regex_escape) ~ '/' }}"
+  tasks:
+    - name: Require explicit destructive-cleanup approval and exact legacy group
+      ansible.builtin.assert:
+        that:
+          - lb_migration_cleanup_approved | default(false) | bool
+          - old_lbs | length == 3
+          - old_lbs | sort == groups.get('postgresql_nodes', []) | sort
+          - new_lbs | length >= 2
+          - old_lbs | intersect(new_lbs) | length == 0
+          - new_lbs | intersect(groups.get('postgresql_nodes', [])) | length == 0
+          - new_lbs | intersect(groups.get('etcd_nodes', [])) | length == 0
+          - not (postgresql_dr_enabled | default(false) | bool)
+          - not (patroni_rest_tls_enabled | default(false) | bool)
+          - not (postgresql_tls_activation_enabled | default(false) | bool)
+        fail_msg: >-
+          Cleanup is only for the approved three-to-five-VM lab cutover.
+          Never remove old LB services before independently verifying the new VIP.
+
+    - name: Require PostgreSQL probe credential without exposing it
+      ansible.builtin.assert:
+        that:
+          - vault_postgres_superuser_password is defined
+          - vault_postgres_superuser_password | string | length > 0
+      no_log: true
+
+    - name: Scan former and current LB addresses before cleanup
+      ansible.builtin.command:
+        argv: [ip, -o, -4, addr, show]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs + new_lbs }}"
+      register: cleanup_all_vips
+      changed_when: false
+
+    - name: Reject cleanup unless exactly one NEW LB owns the VIP
+      ansible.builtin.assert:
+        that:
+          - >-
+            (cleanup_all_vips.results
+             | selectattr('stdout', 'search', vip_search) | list | length) == 1
+          - >-
+            (cleanup_all_vips.results
+             | selectattr('stdout', 'search', vip_search)
+             | map(attribute='item') | first) in new_lbs
+        fail_msg: "Cannot clean old LB while new VIP ownership is not healthy."
+
+    - name: Prove fresh authenticated RW SQL through new VIP before cleanup
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -h
+          - "{{ postgres_cluster_vip }}"
+          - -p
+          - "{{ haproxy_postgresql_port | default(5432) | string }}"
+          - -U
+          - "{{ patroni_superuser_username | default('postgres') }}"
+          - -d
+          - postgres
+          - -Atc
+          - "SELECT NOT pg_is_in_recovery();"
+      environment:
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGSSLMODE: prefer
+        PGCONNECT_TIMEOUT: '5'
+      become: true
+      delegate_to: "{{ new_lbs[0] }}"
+      register: cleanup_rw_sql
+      changed_when: false
+      failed_when: cleanup_rw_sql.rc != 0 or cleanup_rw_sql.stdout | trim != 't'
+      no_log: true
+
+- name: Refuse to decommission an unowned or still-advertising old LB
+  hosts: previous_load_balancer_nodes
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Ensure old VRRP is already stopped before cleanup
+      ansible.builtin.command:
+        argv: [systemctl, is-active, keepalived]
+      changed_when: false
+      failed_when: false
+      register: cleanup_old_vrrp_state
+
+    - name: Reject cleanup if former Keepalived is still active
+      ansible.builtin.assert:
+        that:
+          - cleanup_old_vrrp_state.rc != 0
+
+    - name: Inspect managed marker and HAProxy/VRRP configs
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/postgresql-ha/lb-managed-v1
+        - /etc/haproxy/haproxy.cfg
+        - /etc/keepalived/keepalived.conf
+        - /usr/local/sbin/check_haproxy.sh
+      register: cleanup_old_files
+
+    - name: Require a marker when any project-managed config remains
+      ansible.builtin.assert:
+        that:
+          - >-
+            cleanup_old_files.results[0].stat.isreg | default(false)
+            or (cleanup_old_files.results[1:] | selectattr('stat.exists') | list | length == 0)
+        fail_msg: >-
+          Unmarked old LB configuration exists; refuse to delete unidentified files.
+
+    - name: Check the exact marker value when it still exists
+      ansible.builtin.slurp:
+        src: /etc/postgresql-ha/lb-managed-v1
+      when: cleanup_old_files.results[0].stat.isreg | default(false)
+      register: cleanup_marker_content
+
+    - name: Reject an invalid managed marker
+      ansible.builtin.assert:
+        that:
+          - cleanup_marker_content.content | b64decode | trim == 'lb-managed-v1'
+      when: cleanup_old_files.results[0].stat.isreg | default(false)
+
+    - name: Read HAProxy config to verify project ownership
+      ansible.builtin.slurp:
+        src: /etc/haproxy/haproxy.cfg
+      when: cleanup_old_files.results[1].stat.isreg | default(false)
+      register: cleanup_haproxy_content
+
+    - name: Require expected HAProxy RW frontend before deletion
+      ansible.builtin.assert:
+        that:
+          - "'frontend postgresql_primary' in (cleanup_haproxy_content.content | b64decode)"
+          - "(postgres_cluster_vip ~ ':') in (cleanup_haproxy_content.content | b64decode)"
+      when: cleanup_old_files.results[1].stat.isreg | default(false)
+
+    - name: Read Keepalived config without printing PASS credential
+      ansible.builtin.slurp:
+        src: /etc/keepalived/keepalived.conf
+      when: cleanup_old_files.results[2].stat.isreg | default(false)
+      register: cleanup_keepalived_content
+      no_log: true
+
+    - name: Require expected VRRP instance before deleting its config
+      ansible.builtin.assert:
+        that:
+          - "'vrrp_instance VI_POSTGRESQL' in (cleanup_keepalived_content.content | b64decode)"
+          - "(postgres_cluster_vip ~ '/') in (cleanup_keepalived_content.content | b64decode)"
+      when: cleanup_old_files.results[2].stat.isreg | default(false)
+      no_log: true
+
+    - name: Read old health-check helper to prevent deleting unrelated scripts
+      ansible.builtin.slurp:
+        src: /usr/local/sbin/check_haproxy.sh
+      when: cleanup_old_files.results[3].stat.isreg | default(false)
+      register: cleanup_script_content
+
+    - name: Require recognizable managed health-check helper
+      ansible.builtin.assert:
+        that:
+          - "'systemctl is-active --quiet haproxy' in (cleanup_script_content.content | b64decode)"
+      when: cleanup_old_files.results[3].stat.isreg | default(false)
+
+- name: Decommission only the old project-managed LB services and files
+  hosts: previous_load_balancer_nodes
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Stop and disable old HAProxy without affecting PostgreSQL
+      ansible.builtin.systemd_service:
+        name: haproxy
+        state: stopped
+        enabled: false
+
+    - name: Ensure old Keepalived remains stopped and disabled
+      ansible.builtin.systemd_service:
+        name: keepalived
+        state: stopped
+        enabled: false
+
+    - name: Remove only known project-owned LB config, script and marker
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/haproxy/haproxy.cfg
+        - /etc/keepalived/keepalived.conf
+        - /usr/local/sbin/check_haproxy.sh
+        - /etc/postgresql-ha/lb-managed-v1
+
+    - name: Verify only LB service units were stopped
+      ansible.builtin.command:
+        argv: [systemctl, is-active, "{{ item }}"]
+      loop: [haproxy, keepalived]
+      register: cleanup_stopped_services
+      changed_when: false
+      failed_when: cleanup_stopped_services.rc == 0
+
+- name: Confirm new VIP still works after old-host cleanup
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Query RW SQL through the verified new VIP after cleanup
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -h
+          - "{{ postgres_cluster_vip }}"
+          - -p
+          - "{{ haproxy_postgresql_port | default(5432) | string }}"
+          - -U
+          - "{{ patroni_superuser_username | default('postgres') }}"
+          - -d
+          - postgres
+          - -Atc
+          - "SELECT NOT pg_is_in_recovery();"
+      environment:
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGSSLMODE: prefer
+        PGCONNECT_TIMEOUT: '5'
+      become: true
+      delegate_to: "{{ groups['load_balancer_nodes'][0] }}"
+      register: cleanup_final_sql
+      changed_when: false
+      failed_when: cleanup_final_sql.rc != 0 or cleanup_final_sql.stdout | trim != 't'
+      no_log: true

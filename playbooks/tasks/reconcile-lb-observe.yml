@@ -1,0 +1,32 @@
+---
+- name: Inspect LB role footprint without following symlinks
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop: [/etc/postgresql-ha/lb-managed-v1, /etc/haproxy/haproxy.cfg, /etc/keepalived/keepalived.conf]
+  register: reconcile_lb_paths
+- name: Read LB marker when present
+  ansible.builtin.slurp:
+    src: /etc/postgresql-ha/lb-managed-v1
+  register: reconcile_lb_role_marker
+  when: reconcile_lb_paths.results[0].stat.isreg | default(false)
+- name: Observe LB services independently of database services
+  ansible.builtin.command: "systemctl is-active {{ item }}"
+  loop: [haproxy, keepalived]
+  register: reconcile_lb_services
+  changed_when: false
+  failed_when: reconcile_lb_services.rc not in [0, 3, 4]
+- name: Observe IPv4 addresses on each LB
+  ansible.builtin.command:
+    argv: [ip, -o, -4, addr, show]
+  register: reconcile_lb_ip
+  changed_when: false
+- name: Refuse unowned LB configurations, services or VIP
+  ansible.builtin.assert:
+    that:
+      - not (reconcile_lb_paths.results | map(attribute='stat') | selectattr('islnk', 'defined') | selectattr('islnk') | list | length > 0)
+      - not reconcile_lb_paths.results[0].stat.exists or (reconcile_lb_paths.results[0].stat.isreg | default(false) and reconcile_lb_paths.results[0].stat.uid == 0 and reconcile_lb_paths.results[0].stat.mode == '0644')
+      - not reconcile_lb_paths.results[0].stat.exists or (reconcile_lb_role_marker.content | default('') | b64decode | trim) == 'lb-managed-v1'
+      - reconcile_lb_paths.results[0].stat.exists or not (reconcile_lb_paths.results[1].stat.exists or reconcile_lb_paths.results[2].stat.exists)
+      - reconcile_lb_paths.results[0].stat.exists or (reconcile_lb_services.results[0].rc != 0 and reconcile_lb_services.results[1].rc != 0)
+      - reconcile_lb_paths.results[0].stat.exists or (reconcile_lb_ip.stdout | regex_search('inet ' ~ (postgres_cluster_vip | regex_escape) ~ '/')) is none

@@ -10,5 +10,8 @@ ANSIBLE_FLAGS=("$@")
 python3 scripts/project-self-check.py .
 python3 -m unittest discover -s tests -v
 mapfile -t PLAYBOOKS < <(find playbooks -maxdepth 1 -type f -name '*.yml' | sort)
-ansible-playbook -i "$INV" site.yml "${PLAYBOOKS[@]}" --syntax-check "${ANSIBLE_FLAGS[@]}"
+ansible-playbook \
+  -i inventory/examples/topology-3-vm.yml \
+  -i inventory/examples/syntax-legacy-alias.ini \
+  site.yml "${PLAYBOOKS[@]}" --syntax-check "${ANSIBLE_FLAGS[@]}"
 ansible-playbook -i "$INV" playbooks/finalize-production-readiness.yml "${ANSIBLE_FLAGS[@]}"

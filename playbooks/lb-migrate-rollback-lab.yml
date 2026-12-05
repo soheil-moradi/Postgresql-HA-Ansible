@@ -1,0 +1,187 @@
+---
+# Explicit recovery entrypoint for an interrupted/failed, pre-cleanup lab
+# migration. Do not use after legacy LB configs have been removed.
+- ansible.builtin.import_playbook: inventory-preflight.yml
+
+- name: Verify rollback is approved and old LB config is recoverable
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    old_lbs: "{{ groups.get('previous_load_balancer_nodes', []) }}"
+    new_lbs: "{{ groups.get('load_balancer_nodes', []) }}"
+  tasks:
+    - name: Require explicit approval and the recorded source topology
+      ansible.builtin.assert:
+        that:
+          - lb_migration_rollback_approved | default(false) | bool
+          - old_lbs | length == 3
+          - old_lbs | sort == groups.get('postgresql_nodes', []) | sort
+          - new_lbs | length >= 2
+          - old_lbs | intersect(new_lbs) | length == 0
+          - not (postgresql_dr_enabled | default(false) | bool)
+          - not (patroni_rest_tls_enabled | default(false) | bool)
+          - not (postgresql_tls_activation_enabled | default(false) | bool)
+        fail_msg: >-
+          Only the reviewed, pre-cleanup 3-to-5-VM lab topology can be rolled
+          back. Do not use this playbook after old configs/markers are removed.
+
+    - name: Require password for post-rollback SQL verification
+      ansible.builtin.assert:
+        that:
+          - vault_postgres_superuser_password is defined
+          - vault_postgres_superuser_password | string | length > 0
+      no_log: true
+
+    - name: Prove each old LB still owns its pre-migration config
+      ansible.builtin.stat:
+        path: "{{ item.1 }}"
+      become: true
+      delegate_to: "{{ item.0 }}"
+      loop: "{{ old_lbs | product(['/etc/postgresql-ha/lb-managed-v1', '/etc/keepalived/keepalived.conf', '/etc/haproxy/haproxy.cfg']) | list }}"
+      register: rollback_old_files
+
+    - name: Refuse rollback when an old LB config has already been removed
+      ansible.builtin.assert:
+        that:
+          - item.stat.isreg | default(false)
+        fail_msg: "Missing old config on {{ item.item.0 }}; rollback blocked."
+      loop: "{{ rollback_old_files.results }}"
+      loop_control:
+        label: "{{ item.item.0 }}:{{ item.item.1 }}"
+
+    - name: Verify old HAProxy services still operate
+      ansible.builtin.command:
+        argv: [systemctl, is-active, haproxy]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs }}"
+      changed_when: false
+
+    - name: Verify old managed-marker contents
+      ansible.builtin.slurp:
+        src: /etc/postgresql-ha/lb-managed-v1
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs }}"
+      register: rollback_markers
+
+    - name: Reject mismatched old markers
+      ansible.builtin.assert:
+        that:
+          - item.content | b64decode | trim == 'lb-managed-v1'
+      loop: "{{ rollback_markers.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Read existing old Keepalived configurations privately
+      ansible.builtin.slurp:
+        src: /etc/keepalived/keepalived.conf
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs }}"
+      register: rollback_old_vrrp_configs
+      no_log: true
+
+    - name: Ensure every old config references the original RW VIP
+      ansible.builtin.assert:
+        that:
+          - "'vrrp_instance VI_POSTGRESQL' in (item.content | b64decode)"
+          - "(postgres_cluster_vip ~ '/') in (item.content | b64decode)"
+      loop: "{{ rollback_old_vrrp_configs.results }}"
+      no_log: true
+
+- name: Recover the old VIP without allowing independent VRRP groups to overlap
+  hosts: localhost
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    old_lbs: "{{ groups['previous_load_balancer_nodes'] }}"
+    new_lbs: "{{ groups['load_balancer_nodes'] }}"
+    vip_search: "{{ 'inet ' ~ (postgres_cluster_vip | regex_escape) ~ '/' }}"
+  tasks:
+    - name: Stop all NEW Keepalived processes before touching OLD ones
+      ansible.builtin.systemd_service:
+        name: keepalived
+        state: stopped
+        enabled: false
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ new_lbs }}"
+
+    - name: Observe all destinations after new VRRP shutdown
+      ansible.builtin.command:
+        argv: [ip, -o, -4, addr, show]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ new_lbs }}"
+      register: rollback_new_vip_scan
+      changed_when: false
+
+    - name: Refuse to start OLD VRRP while a new VIP still exists
+      ansible.builtin.assert:
+        that:
+          - >-
+            (rollback_new_vip_scan.results
+             | selectattr('stdout', 'search', vip_search) | list | length) == 0
+        fail_msg: "New LB still owns RW VIP; old LB startup is blocked."
+
+    - name: Restore all three OLD Keepalived processes
+      ansible.builtin.systemd_service:
+        name: keepalived
+        state: started
+        enabled: true
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs }}"
+
+    - name: Observe complete VIP ownership after rollback
+      ansible.builtin.command:
+        argv: [ip, -o, -4, addr, show]
+      become: true
+      delegate_to: "{{ item }}"
+      loop: "{{ old_lbs + new_lbs }}"
+      register: rollback_all_vips
+      changed_when: false
+
+    - name: Require exactly one old VIP owner
+      ansible.builtin.assert:
+        that:
+          - >-
+            (rollback_all_vips.results
+             | selectattr('stdout', 'search', vip_search) | list | length) == 1
+          - >-
+            (rollback_all_vips.results
+             | selectattr('stdout', 'search', vip_search)
+             | map(attribute='item') | first) in old_lbs
+        fail_msg: "Rollback not healthy; escalate without restarting other services."
+
+    - name: Prove real authenticated RW SQL through restored old VIP
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -h
+          - "{{ postgres_cluster_vip }}"
+          - -p
+          - "{{ haproxy_postgresql_port | default(5432) | string }}"
+          - -U
+          - "{{ patroni_superuser_username | default('postgres') }}"
+          - -d
+          - postgres
+          - -Atc
+          - "SELECT NOT pg_is_in_recovery();"
+      environment:
+        PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+        PGSSLMODE: prefer
+        PGCONNECT_TIMEOUT: '5'
+      become: true
+      delegate_to: "{{ old_lbs[0] }}"
+      register: rollback_sql
+      changed_when: false
+      retries: 15
+      delay: 2
+      until: rollback_sql.rc == 0 and rollback_sql.stdout | trim == 't'
+      no_log: true

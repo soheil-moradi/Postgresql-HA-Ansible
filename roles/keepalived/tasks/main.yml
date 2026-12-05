@@ -1,9 +1,20 @@
 ---
+- name: Validate explicitly enabled replica-only read endpoint policy
+  ansible.builtin.assert:
+    that:
+      - postgres_read_vip is defined
+      - postgres_read_vip != postgres_cluster_vip
+      - postgresql_read_max_lag_bytes is defined
+      - postgresql_read_max_lag_bytes | string is match('^[0-9]+$')
+      - postgresql_read_max_lag_bytes | int >= 0
+  when: postgresql_read_endpoint_enabled | default(false) | bool
 - name: Install Keepalived
   ansible.builtin.apt:
     name: keepalived
     state: present
     policy_rc_d: 101
+    update_cache: true
+    cache_valid_time: 3600
 
 - name: Install HAProxy health check script for Keepalived
   ansible.builtin.template:

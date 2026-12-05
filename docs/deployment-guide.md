@@ -1,8 +1,13 @@
-# 🚀 Deployment Guide
+# 🚧 Historical Component Deployment Reference
 
-![Workflow](https://img.shields.io/badge/workflow-preflight_%E2%86%92_deploy_%E2%86%92_validate-blue)
+![Workflow](https://img.shields.io/badge/status-legacy_reference-orange)
 
-This guide describes a clean three-node deployment and the safe post-deployment capabilities.
+> **Do not use this guide as the current operator workflow.** The agreed
+> operator contract is one private role-based inventory and one command:
+> `ansible-playbook -i inventory.yml playbooks/reconcile.yml`. The current
+> reconcile implementation remains a bounded development/lab candidate and
+> is not production-qualified. This document is retained only for historical
+> component-level context until the remaining capabilities are unified.
 
 ## 0. Clone and enter the repository
 
@@ -38,25 +43,25 @@ For isolated environments, all required packages must exist in the internal repo
 
 ## 2. Configure inventory
 
-Edit:
+For historical component workflows only, edit a private copy of `inventory/production/hosts.yml`. For the canonical lifecycle, use the role-based inventory contract in [Inventory Contract](inventory-contract-v1.md).
 
-```text
-inventory/production/hosts.yml
-```
-
-Example only:
+Example only (legacy compatibility group; not a complete role-based inventory):
 
 ```yaml
 all:
   children:
     postgresql_cluster:
-      hosts:
-        pg-node-01:
-          ansible_host: 10.10.20.11
-          node_fqdn: pg-node-01.example.local
-          postgres_data_device: /dev/sdb
-          keepalived_priority: 150
+      children:
+        postgresql_nodes:
+          hosts:
+            pg-node-01:
+              ansible_host: 192.0.2.11
+              node_fqdn: pg-node-01.example.invalid
+              postgres_data_device: /dev/disk/by-id/REPLACE_WITH_STABLE_ID
 ```
+
+All addresses in the public template are documentation-only. Replace them in
+an untracked private inventory before any real operation.
 
 Use unique IPs, FQDNs and Keepalived priorities.
 

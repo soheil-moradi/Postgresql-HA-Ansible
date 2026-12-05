@@ -3,3 +3,11 @@ patroni_rest_tls_enabled: false
 patroni_rest_tls_ca_file: /etc/patroni/tls/ca.crt
 haproxy_patroni_tls_directory: /etc/haproxy/tls
 haproxy_patroni_tls_ca_file: /etc/haproxy/tls/patroni-ca.crt
+
+# LB hosts need not be database hosts. Keep usable defaults independent of
+# any PostgreSQL node group_vars attached to a dedicated LB machine.
+postgresql_port: 5432
+patroni_rest_port: 8008
+haproxy_postgresql_port: 5432
+haproxy_stats_bind: 127.0.0.1
+haproxy_stats_port: 7000

@@ -1,47 +1,27 @@
-# فهرست مستندات فارسی
+# 📚 Documentation
 
-راهنمای اصلی استقرار و عملیات در [راهنمای جامع فارسی](راهنمای-جامع-استقرار-و-عملیات.md)
-قرار دارد. نام متغیرها، playbookها و فایل‌های فنی عمداً انگلیسی است تا مستقیماً
-در repository قابل استفاده باشد.
+Start with the [single-entry lifecycle contract](lifecycle-reconciliation.md). The current source is a development candidate, not a release. Historical standalone procedures are retained for implementation reference and are not the operator interface.
 
-## شروع سریع
+## Architecture and configuration
 
-- [راهنمای جامع استقرار و عملیات](راهنمای-جامع-استقرار-و-عملیات.md)
-- [راهنمای TLS](راهنمای-tls.md)
-- [ساخت کاربر و دیتابیس](راهنمای-ساخت-کاربر-و-دیتابیس.md)
-- [معماری](architecture.md)
-- [استقرار](deployment-guide.md)
-- [پیش‌نیازها و preflight](preflight.md)
-- [اعتبارسنجی](validation.md)
-- [مرجع تنظیمات](configuration-reference.md)
+- [Architecture](architecture.md)
+- [Inventory contract](inventory-contract-v1.md)
+- [Storage contract](storage-contract-v1.md)
+- [Configuration reference](configuration-reference.md)
+- [Lifecycle contract](lifecycle-reconciliation.md)
+- [Release readiness audit](release-readiness-audit.md)
+- [Membership Transaction Journal](transaction-journal.md)
+- [Ports and endpoints](ports-and-endpoints.md)
 
-## عملیات و بازیابی
+## Operations and security — legacy reference
 
-- [راهنمای عملیات](operations-guide.md)
-- [Failover و Switchover](failover-and-switchover.md)
-- [پایش](monitoring.md)
-- [ثبت رخداد](logging.md)
-- [پشتیبان و بازیابی](backup-and-restore.md)
-- [بازسازی نود](node-rebuild.md)
-- [افزایش دیسک](disk-expansion.md)
-- [عیب‌یابی](troubleshooting.md)
+- [Failover and switchover](failover-and-switchover.md)
+- [Backup and recovery](backup-and-restore.md)
+- [Access management](postgresql-access-management.md)
+- [TLS](postgresql-tls.md) and [network hardening](network-hardening.md)
+- [Monitoring](monitoring.md) and [logging](logging.md)
+- [Troubleshooting](troubleshooting.md)
+- [Architecture decisions](DECISIONS.md)
+- [Production qualification](production-readiness.md)
 
-## امنیت
-
-- [سخت‌سازی امنیتی](security-hardening.md)
-- [سخت‌سازی شبکه](network-hardening.md)
-- [مدیریت دسترسی PostgreSQL](postgresql-access-management.md)
-- [فعال‌سازی TLS PostgreSQL](postgresql-tls-activation.md)
-- [پورت‌ها و endpointها](ports-and-endpoints.md)
-- [مدیریت secretها](secrets-management.md)
-
-## پروژه و تغییرات
-
-- [تصمیم‌های معماری](DECISIONS.md)
-- [مراحل بعدی](NEXT_PHASES.md)
-- [آمادگی production](production-readiness.md)
-- [کامل بودن پروژه](project-completeness.md)
-- [مدیریت patch](patch-management.md)
-
-برای checklist نهایی، ابتدا preflight، سپس validation و در پایان auditهای backup،
-شبکه، TLS و monitoring را اجرا کنید.
+Do not execute an old deployment or role-specific runbook as a substitute for the canonical lifecycle. The unified integration status and limitations are recorded in the lifecycle contract.

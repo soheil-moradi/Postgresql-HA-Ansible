@@ -1,0 +1,52 @@
+---
+# Only invoked after the replacement playbook validates the live quorum,
+# original member ID, approved cluster ID and replacement ownership marker.
+- name: Refresh package metadata and install etcd without starting it
+  ansible.builtin.apt:
+    name: [etcd-client, etcd-server]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    policy_rc_d: 101
+- name: Read replacement etcd server version before membership mutation
+  ansible.builtin.command: etcd --version
+  register: replacement_server_version
+  changed_when: false
+- name: Require the same etcd release as the existing voters
+  ansible.builtin.assert:
+    that:
+      - "('etcd Version: ' ~ recovery_plan.version) in replacement_server_version.stdout_lines"
+- name: Inspect replacement member data before installing configuration
+  ansible.builtin.stat:
+    path: "{{ etcd_data_dir }}/member"
+  register: replacement_etcd_data
+- name: Refuse old or unexpected member data before registering a replacement
+  ansible.builtin.assert:
+    that:
+      - not replacement_etcd_data.stat.exists or recovery_plan.state == 'learner'
+      - etcd_data_dir == '/var/lib/etcd'
+      - etcd_client_port | int == 2379
+      - etcd_peer_port | int == 2380
+      - not (etcd_tls_enabled | bool)
+- name: Create the expected etcd data directory
+  ansible.builtin.file:
+    path: "{{ etcd_data_dir }}"
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: '0700'
+- name: Render only the replacement member configuration for an existing cluster
+  ansible.builtin.template:
+    src: etcd.j2
+    dest: /etc/default/etcd
+    owner: root
+    group: root
+    mode: '0640'
+  vars:
+    etcd_initial_cluster_state: existing
+    etcd_cluster_token: "{{ 'lab-' ~ ((groups['etcd_nodes'] | map('extract', hostvars, 'ansible_host') | join(',')) | hash('sha256'))[:20] }}"
+  register: replacement_etcd_config
+- name: Never restart a running member during recovery
+  ansible.builtin.assert:
+    that:
+      - not (replacement_etcd_config.changed and recovery_local_service.rc == 0)

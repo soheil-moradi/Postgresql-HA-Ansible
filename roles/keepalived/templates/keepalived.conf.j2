@@ -23,11 +23,13 @@ vrrp_instance VI_POSTGRESQL {
 {% endif %}
 
     unicast_src_ip {{ ansible_host }}
+{% if groups.get('load_balancer_nodes', groups.get('postgresql_cluster', [])) | length > 1 %}
     unicast_peer {
-{% for host in groups['postgresql_cluster'] if host != inventory_hostname %}
+{% for host in groups.get('load_balancer_nodes', groups.get('postgresql_cluster', [])) if host != inventory_hostname %}
         {{ hostvars[host].ansible_host }}
 {% endfor %}
     }
+{% endif %}
 
     authentication {
         auth_type PASS
@@ -36,6 +38,9 @@ vrrp_instance VI_POSTGRESQL {
 
     virtual_ipaddress {
         {{ postgres_cluster_vip }}/{{ postgres_cluster_vip_prefix }} dev {{ keepalived_interface }}
+{% if postgresql_read_endpoint_enabled | default(false) | bool %}
+        {{ postgres_read_vip }}/{{ postgres_cluster_vip_prefix }} dev {{ keepalived_interface }}
+{% endif %}
     }
 
     track_script {

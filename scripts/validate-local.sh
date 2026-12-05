@@ -12,6 +12,10 @@ done
 
 printf '\n== Inventory preflight (controller only) ==\n'
 ansible-playbook -i inventory/examples/topology-3-vm.yml playbooks/inventory-preflight.yml
+ansible-playbook -i inventory/examples/topology-5-vm.yml playbooks/inventory-preflight.yml
+ansible-playbook -i inventory/examples/topology-8-vm.yml playbooks/inventory-preflight.yml
+ansible-playbook -i inventory/examples/topology-7-vm.yml playbooks/inventory-preflight.yml
+ansible-playbook -i inventory/examples/topology-9-vm.yml playbooks/inventory-preflight.yml
 
 # Parse every playbook before running tests that invoke ansible-playbook.
 # This surfaces invalid roles/playbooks instead of an opaque controller-gate failure.

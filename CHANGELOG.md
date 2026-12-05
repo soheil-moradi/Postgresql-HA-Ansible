@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-05 — Durable membership transaction groundwork
+
+- Allow the controller receipt to observe a role-topology change without accepting endpoint-policy drift.
+- Add deterministic role-plan content hashing and a controller-local per-step transaction journal with unique transaction instances.
+- Persist step intent before external work; require exact observed precondition/target evidence before retry or verification.
+- Mark interrupted running steps uncertain, recover journal/pointer crash windows, and preserve repeated transition history.
+- Integrate topology-change planning into the canonical `playbooks/reconcile.yml` path; it records the transaction and stops before managed-host mutation until the membership executor is implemented and qualified.
+- Configure project-local Ansible action/filter plugin paths explicitly in `ansible.cfg`.
+- Add offline journal state-machine and canonical-path regression tests. No live etcd/PostgreSQL/LB membership operation is enabled by this change.
+
 ## Initial documented release — 2026-08
 
 ### Core HA

@@ -1,6 +1,8 @@
 # 🧾 Project Completeness Checklist
 
-![Core](https://img.shields.io/badge/core_HA-complete-success)
+> **Development status:** This is a repository capability inventory, not a release certification. A checked role-level capability is not necessarily integrated into `reconcile.yml` or qualified end-to-end. See [Release Readiness Audit](release-readiness-audit.md) for the current single-entry lifecycle boundaries and blockers.
+
+![Core](https://img.shields.io/badge/core_HA-implemented%20%2F%20qualification%20pending-orange)
 ![Docs](https://img.shields.io/badge/documentation-complete-success)
 ![Environment Gates](https://img.shields.io/badge/environment_gates-explicit-orange)
 

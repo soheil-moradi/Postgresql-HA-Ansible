@@ -33,9 +33,28 @@ backend patroni_primary_nodes
     http-check connect ssl verify required ca-file {{ haproxy_patroni_tls_ca_file }}
 {% endif %}
     http-check expect status 200
-{% for host in groups['postgresql_cluster'] %}
+{% for host in groups.get('postgresql_nodes', groups.get('postgresql_cluster', [])) %}
     server {{ host }} {{ hostvars[host].ansible_host }}:{{ postgresql_port }} check port {{ patroni_rest_port }} inter 2s fall 3 rise 2 on-marked-down shutdown-sessions
 {% endfor %}
+
+{% if postgresql_read_endpoint_enabled | default(false) | bool %}
+# No backup server and no primary fallback. A missing eligible replica fails closed.
+frontend postgresql_readonly
+    bind {{ postgres_read_vip }}:{{ haproxy_postgresql_port }}
+    mode tcp
+    default_backend patroni_readonly_nodes
+
+backend patroni_readonly_nodes
+    mode tcp
+    option httpchk GET /replica?lag={{ postgresql_read_max_lag_bytes | int }}
+{% if patroni_rest_tls_enabled | bool %}
+    http-check connect ssl verify required ca-file {{ haproxy_patroni_tls_ca_file }}
+{% endif %}
+    http-check expect status 200
+{% for host in groups.get('postgresql_nodes', groups.get('postgresql_cluster', [])) %}
+    server {{ host }} {{ hostvars[host].ansible_host }}:{{ postgresql_port }} check port {{ patroni_rest_port }} inter 2s fall 1 rise 2 on-marked-down shutdown-sessions
+{% endfor %}
+{% endif %}
 
 listen local_stats
     bind {{ haproxy_stats_bind }}:{{ haproxy_stats_port }}
@@ -58,7 +77,7 @@ frontend prometheus_metrics
     mode http
 
 {% if postgresql_monitoring_cidrs | default([]) | length > 0 %}
-    acl prometheus_allowed_source src {{ (postgresql_monitoring_cidrs + (groups['postgresql_cluster'] | map('extract', hostvars, 'ansible_host') | list)) | join(' ') }}
+    acl prometheus_allowed_source src {{ (postgresql_monitoring_cidrs + (((groups.get('postgresql_nodes', groups.get('postgresql_cluster', [])) + groups.get('load_balancer_nodes', [])) | unique | list) | map('extract', hostvars, 'ansible_host') | list)) | join(' ') }}
     http-request deny unless prometheus_allowed_source
 {% endif %}
 

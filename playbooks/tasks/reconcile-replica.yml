@@ -1,0 +1,172 @@
+---
+- name: Require an empty replacement or an owned, uninitialized retry
+  ansible.builtin.assert:
+    that:
+      - reconcile_services.results[0].rc != 0
+      - reconcile_services.results[1].rc != 0
+      - reconcile_services.results[2].rc != 0
+      - reconcile_listeners.stdout | trim | length == 0
+      - not reconcile_paths.results[3].stat.exists
+    fail_msg: >-
+      Existing PostgreSQL data, a listener or a running service needs explicit
+      investigation. This lab path never deletes or rewinds local data.
+
+- name: Check any incomplete data directory before proceeding
+  ansible.builtin.find:
+    paths: "{{ reconcile_data }}"
+    hidden: true
+    recurse: false
+    file_type: any
+  register: reconcile_incomplete_data
+  when: reconcile_paths.results[2].stat.isdir | default(false)
+
+- name: Refuse nonempty incomplete database data
+  ansible.builtin.assert:
+    that:
+      - reconcile_incomplete_data.matched | default(0) | int == 0
+
+- name: Install only the prerequisites required by the storage role
+  ansible.builtin.apt:
+    name: [lvm2, xfsprogs, e2fsprogs, python3-apt]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    policy_rc_d: 101
+
+- name: Reconcile the declared disk using the existing guarded storage role
+  ansible.builtin.include_role:
+    name: storage
+
+# A managed LV may have been unmounted during discovery. Recheck the real
+# mounted contents before any PostgreSQL package/configuration or service action.
+- name: Inspect the mounted PostgreSQL paths without following symlinks
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop:
+    - "{{ reconcile_data | dirname }}"
+    - "{{ reconcile_data }}"
+    - "{{ reconcile_data }}/PG_VERSION"
+    - "{{ reconcile_data | dirname }}/main"
+  register: reconcile_mounted_paths
+
+- name: Reject existing database data or unexpected mounted paths
+  ansible.builtin.assert:
+    that:
+      - not reconcile_mounted_paths.results[0].stat.exists or (reconcile_mounted_paths.results[0].stat.isdir | default(false) and not reconcile_mounted_paths.results[0].stat.islnk | default(false))
+      - not reconcile_mounted_paths.results[1].stat.exists or (reconcile_mounted_paths.results[1].stat.isdir | default(false) and not reconcile_mounted_paths.results[1].stat.islnk | default(false))
+      - not reconcile_mounted_paths.results[2].stat.exists
+      - not reconcile_mounted_paths.results[3].stat.exists
+    fail_msg: Refusing existing or unknown database data on the mounted filesystem.
+
+- name: Inspect any incomplete database directory on the mounted filesystem
+  ansible.builtin.find:
+    paths: "{{ reconcile_data }}"
+    hidden: true
+    recurse: false
+    file_type: any
+  register: reconcile_mounted_entries
+  when: reconcile_mounted_paths.results[1].stat.isdir | default(false)
+
+- name: Require the mounted database directory to be empty
+  ansible.builtin.assert:
+    that:
+      - reconcile_mounted_entries.matched | int == 0
+      - reconcile_mounted_entries.skipped_paths | default({}) | length == 0
+    fail_msg: Refusing nonempty or unreadable database data on the mounted filesystem.
+  when: reconcile_mounted_paths.results[1].stat.isdir | default(false)
+
+- name: Verify target can reach the currently discovered primary before installing Patroni
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[reconcile_plan.leader].ansible_host }}"
+    port: 5432
+    timeout: 10
+
+- name: Create a private directory for the existing database ownership contract
+  ansible.builtin.file:
+    path: /etc/patroni
+    state: directory
+    mode: '0750'
+
+- name: Record ownership before installing the database role
+  ansible.builtin.copy:
+    dest: /etc/patroni/.lab-bootstrap-owner
+    content: "{{ reconcile_scope }}|{{ inventory_hostname }}|{{ ansible_host }}|16"
+    owner: root
+    group: root
+    mode: '0600'
+
+- name: Reuse the existing PostgreSQL and Patroni installation role
+  ansible.builtin.include_role:
+    name: patroni
+
+- name: Prove superuser authentication from the replacement before starting Patroni
+  ansible.builtin.command:
+    argv: [psql, -X, -w, -At, -v, ON_ERROR_STOP=1, -h, "{{ hostvars[reconcile_plan.leader].ansible_host }}", -p, '5432', -U, "{{ patroni_superuser_username | default('postgres') }}", -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system() WHERE NOT pg_is_in_recovery();']
+  environment:
+    PGPASSWORD: "{{ vault_postgres_superuser_password }}"
+    PGCONNECT_TIMEOUT: '5'
+  register: reconcile_direct_sql
+  changed_when: false
+  no_log: true
+  failed_when: reconcile_direct_sql.rc != 0 or reconcile_direct_sql.stdout | trim != reconcile_dcs_id
+
+- name: Prove replication authentication without initiating a base backup
+  ansible.builtin.command:
+    argv:
+      - psql
+      - -X
+      - -w
+      - -At
+      - -v
+      - ON_ERROR_STOP=1
+      - -d
+      - "host={{ hostvars[reconcile_plan.leader].ansible_host }} port=5432 user={{ patroni_replication_username | default('replicator') }} dbname=postgres replication=true connect_timeout=5"
+      - -c
+      - IDENTIFY_SYSTEM
+  environment:
+    PGPASSWORD: "{{ vault_postgres_replication_password }}"
+  register: reconcile_replication_probe
+  changed_when: false
+  no_log: true
+  failed_when: reconcile_replication_probe.rc != 0 or reconcile_replication_probe.stdout.split('|')[0] != reconcile_dcs_id
+
+- name: Recheck DCS initialize identity immediately before starting Patroni
+  ansible.builtin.command:
+    argv: [etcdctl, --endpoints=http://127.0.0.1:2379, get, "{{ patroni_namespace | default('/service/') }}{{ reconcile_scope }}/initialize", --print-value-only]
+  delegate_to: "{{ groups['etcd_nodes'][0] }}"
+  connection: ssh
+  environment:
+    ETCDCTL_API: '3'
+  register: reconcile_before_start_id
+  changed_when: false
+  failed_when: reconcile_before_start_id.rc != 0 or reconcile_before_start_id.stdout | trim != reconcile_dcs_id
+
+- name: Recheck primary is still primary immediately before starting the replica
+  ansible.builtin.uri:
+    url: "http://{{ hostvars[reconcile_plan.leader].ansible_host }}:{{ patroni_rest_port | default(8008) }}/primary"
+    status_code: 200
+    timeout: 5
+
+- name: Start Patroni only on the replacement node
+  ansible.builtin.systemd_service:
+    name: patroni
+    enabled: true
+    state: started
+
+- name: Wait until the replacement is a streaming replica
+  ansible.builtin.uri:
+    url: "http://{{ ansible_host }}:{{ patroni_rest_port | default(8008) }}/replica"
+    status_code: 200
+    timeout: 5
+  register: reconcile_replica_health
+  retries: 120
+  delay: 5
+  until: reconcile_replica_health.status | default(0) == 200
+
+- name: Verify local replica has original system identity and is in recovery
+  ansible.builtin.command:
+    argv: [runuser, -u, postgres, --, psql, -X, -At, -v, ON_ERROR_STOP=1, -d, postgres, -c, 'SELECT system_identifier FROM pg_control_system() WHERE pg_is_in_recovery();']
+  register: reconcile_restored_id
+  changed_when: false
+  failed_when: reconcile_restored_id.rc != 0 or reconcile_restored_id.stdout | trim != reconcile_dcs_id

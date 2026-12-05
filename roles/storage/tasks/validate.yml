@@ -29,6 +29,9 @@
       - storage_device_stat.stat.isblk | default(false)
     fail_msg: "Configured PostgreSQL data device is not a block device."
 
+- name: Verify selected device against the full root ancestry and mount policy
+  ansible.builtin.import_tasks: preflight-device.yml
+
 - name: Inspect the target device and all dependent devices without modifying them
   ansible.builtin.command:
     argv:
@@ -203,6 +206,7 @@
   ansible.builtin.assert:
     that:
       - storage_unmounted_destination_entries.matched | int == 0
+      - storage_unmounted_destination_entries.skipped_paths | default({}) | length == 0
     fail_msg: >-
       The destination directory contains files but is not mounted; mounting
       here could hide existing OS-disk data. Investigate manually.
@@ -222,3 +226,13 @@
     that:
       - storage_fstab_source.rc != 0 or storage_fstab_source.stdout | trim in ['/dev/' ~ postgres_vg_name ~ '/' ~ postgres_lv_name, '/dev/mapper/' ~ postgres_vg_name ~ '-' ~ postgres_lv_name]
     fail_msg: "fstab already contains a different source for PostgreSQL mountpoint."
+
+- name: Recheck the selected alias immediately before storage role mutation
+  ansible.builtin.command:
+    argv: [readlink, -e, --, "{{ storage_selected_device }}"]
+  register: storage_mutation_realpath
+  changed_when: false
+- name: Require the same physical path observed at preflight
+  ansible.builtin.assert:
+    that:
+      - storage_mutation_realpath.stdout | trim == storage_pinned_realpath
