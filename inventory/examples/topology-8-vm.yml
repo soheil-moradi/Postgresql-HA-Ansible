@@ -1,0 +1,26 @@
+---
+# Documentation-only independent role placement; never contact these addresses.
+all:
+  vars:
+    postgres_cluster_vip: 192.0.2.100
+    postgres_read_vip: 192.0.2.101
+    postgres_cluster_dns_name: pg-rw.db.example.invalid
+    postgres_read_dns_name: pg-ro.db.example.invalid
+    postgres_cluster_vip_prefix: 24
+    postgresql_dr_enabled: false
+    patroni_synchronous_mode: false
+  children:
+    postgresql_nodes:
+      hosts:
+        pg01: {ansible_host: 192.0.2.11, node_fqdn: pg01.example.invalid, postgres_data_device: /dev/disk/by-id/wwn-0x5000000000000001}
+        pg02: {ansible_host: 192.0.2.12, node_fqdn: pg02.example.invalid, postgres_data_device: /dev/disk/by-id/wwn-0x5000000000000002}
+        pg03: {ansible_host: 192.0.2.13, node_fqdn: pg03.example.invalid, postgres_data_device: /dev/disk/by-id/wwn-0x5000000000000003}
+    etcd_nodes:
+      hosts:
+        dcs01: {ansible_host: 192.0.2.31}
+        dcs02: {ansible_host: 192.0.2.32}
+        dcs03: {ansible_host: 192.0.2.33}
+    load_balancer_nodes:
+      hosts:
+        lb01: {ansible_host: 192.0.2.51, keepalived_priority: 150}
+        lb02: {ansible_host: 192.0.2.52, keepalived_priority: 140}
